@@ -7,15 +7,7 @@ services:
     envVars:
       - key: TELEGRAM_BOT_TOKEN
         sync: false
-      - key: ADMIN_IDS
+      - key: FIREBASE_SERVICE_ACCOUNT_JSON
         sync: false
-      - key: FORCE_JOIN_CHANNEL
-        sync: false
-      - key: FORCE_JOIN_URL
-        sync: false
-      - key: DATABASE_PATH
-        value: /var/data/catalog.sqlite3
-    disk:
-      name: mf-series-bot-data
-      mountPath: /var/data
-      sizeGB: 1
+      - key: LOG_LEVEL
+        value: INFO

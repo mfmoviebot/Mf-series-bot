@@ -1,52 +1,46 @@
 # MF SERIES BOT
 
-A Telegram series-file catalogue bot written in Python. Users search by series title, choose an inline button, join a required channel, and receive a catalogue file in their private chat. The bot attempts to delete the delivered file message after 10 minutes.
+A Telegram series-file catalogue bot using Firebase Firestore for its catalogue, admin list, force-join settings, storage-channel setting, and timed deletion queue. Users search a series title, select an inline result, satisfy the force-join check, and receive the registered Telegram file. Delivered file messages are scheduled for deletion after 10 minutes.
 
-Only add and share files you own or are authorized to distribute. This bot is a catalogue/delivery tool; it does not fetch series files from the internet.
+Only upload/share files you own or are authorized to distribute. This bot does not fetch media from the internet.
 
-## Admin setup
+## Required setup
 
-1. Create the bot through [@BotFather](https://t.me/BotFather), then keep its token private.
-2. Find your Telegram numeric user ID (for example, via `@userinfobot`).
-3. Set `TELEGRAM_BOT_TOKEN` and `ADMIN_IDS` (comma-separated user IDs) as environment variables.
-4. Optionally set `FORCE_JOIN_CHANNEL` (e.g. `@MyChannel`) and `FORCE_JOIN_URL` before launch. Alternatively use `/setjoin <@channel or ID> <Telegram join URL>` after launch.
-5. Add the bot as an administrator of the required channel so Telegram permits membership checks.
+1. Create the bot using [@BotFather](https://t.me/BotFather).
+2. Create a Firebase project and enable **Cloud Firestore**.
+3. Create a Firebase service account with Firestore access. Add its JSON as the Render secret `FIREBASE_SERVICE_ACCOUNT_JSON`.
+4. Set `TELEGRAM_BOT_TOKEN` and `FIREBASE_SERVICE_ACCOUNT_JSON` in Render. Do not commit either secret to GitHub.
+5. Deploy the Render Blueprint. On first startup, open the private Render worker logs to see the one-time admin claim code. In a private chat with the bot, send `/claim <code>`. The first claimant becomes the owner admin; the code is invalidated. Keep the code private.
 
-Admin commands:
+Firebase Admin credentials are required for secure server-side Firestore access. Telegram Bot API ID and API hash are not used by this Bot API implementation; they are needed only for Telegram MTProto/user-client workflows. Do not add them unless a separate authorized feature requires them.
 
-- `/admin` or `/help` — command guide
-- `/add <series title>` — then send/forward a document, video, audio file, or animation to register it
-- `/cancel` — cancel a pending add
-- `/list [keyword]` — list registered items
-- `/delete <id>` — hide an item from search
-- `/setjoin <channel> <join URL>` — set/update force-join channel
-- `/channel` — inspect force-join settings
-- `/stats` — catalogue and pending deletion counts
+## Admin bot commands
 
-Regular users send a series title, choose an inline result, join the channel if prompted, then tap **I joined — verify**. The file message is scheduled for deletion after 10 minutes. Telegram bots can delete their own messages in private chats; if a user manually deletes the message or Telegram makes it unavailable sooner, the scheduled delete is harmlessly skipped.
+- `/admin` or `/help` — show admin command list
+- `/claim <code>` — one-time first admin setup
+- `/add <series title>` — then send/forward an authorized document, video, audio, or animation
+- `/cancel` — cancel pending file registration
+- `/list [keyword]` — browse the active Firestore catalogue
+- `/delete <document ID>` — hide an item from search
+- `/set_storage <channel ID or off>` — archive new uploads to a Telegram storage channel (bot must be able to post there)
+- `/set_join <channel ID or off> [join URL]` — configure required join channel
+- `/config` — inspect non-secret channel settings
+- `/admin_add <numeric user ID>` / `/admin_remove <numeric user ID>` — manage admins
+- `/admins` and `/stats`
+
+For force-join checks, add the bot as an administrator of the required channel. Use a numeric channel ID such as `-100...` when possible. The storage channel is optional; if configured, the bot copies registered uploads to it as an archive. The catalogue stores file IDs in Firestore.
+
+## Data notes
+
+Firestore collection names: `files`, `admins`, `config`, and `deletions`. Search uses a bounded scan (up to 3,000 records) and substring matching; very large catalogues should use a dedicated search index. Firestore deletion records persist across worker restarts. Telegram deletion is best-effort because Telegram may make messages unavailable sooner or a user may remove them first.
 
 ## Local run
 
-Python 3.10+ is recommended.
-
 ```bash
 python -m venv .venv
-source .venv/bin/activate  # Windows: .venv\\Scripts\\activate
+source .venv/bin/activate
 pip install -r requirements.txt
 export TELEGRAM_BOT_TOKEN="your-token"
-export ADMIN_IDS="123456789"
+export FIREBASE_SERVICE_ACCOUNT_JSON='{"type":"service_account", ...}'
 python bot.py
 ```
-
-For local testing, SQLite creates `data/catalog.sqlite3` automatically.
-
-## Deploy on Render
-
-The included `render.yaml` defines a persistent background worker and disk. Connect the GitHub repository in Render and deploy the Blueprint. Add the Telegram token and admin IDs in the Render environment settings; never commit real credentials. Configure the persistent disk for the SQLite database. A Render API key is not needed for a dashboard/Blueprint deployment; it is only needed for API-based deployment automation.
-
-## Notes
-
-- Force-join verification requires the bot to be an administrator in the channel.
-- The required channel can be public or private (use the appropriate channel ID and invite link).
-- Admin permissions are based on Telegram numeric IDs in `ADMIN_IDS`.
-- Files are stored by Telegram `file_id` in SQLite; the bot does not download their contents to disk.
