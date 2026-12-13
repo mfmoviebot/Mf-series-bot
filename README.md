@@ -1,6 +1,6 @@
 # MF SERIES BOT
 
-Python Telegram catalogue bot using Firebase Realtime Database. It supports title search, inline file choices, force-join verification, file delivery with a 10-minute deletion, user broadcasts, and a Render health endpoint.
+Python Telegram catalogue bot using Firebase Realtime Database. It supports title search with ten results per page, inline file choices, force-join verification, user broadcasts, 15-minute auto-deletion of bot messages/files, and a Render health endpoint.
 
 Only share media you own or are authorized to distribute.
 
@@ -15,7 +15,7 @@ The worker listens on Render's `PORT` with `/health`. Search shows a typing indi
 - `/start` — start/opt into bot and broadcasts
 - `/ping` — confirm bot is online
 - `/stop` — opt out of broadcast messages
-- Send a series title — search catalogue and choose a result button
+- Send a series title — search catalogue; results show ten per page with Previous/Next buttons
 
 ## Admin commands
 
@@ -34,6 +34,8 @@ The worker listens on Render's `PORT` with `/health`. Search shows a typing indi
 - `/admins`, `/config`, `/stats`
 
 Private users are recorded under `/users`; catalogue entries, config, admins, and deletion jobs are stored under `/files`, `/config`, `/admins`, and `/deletions`. RTDB title search scans up to 3,000 records. Broadcast users can opt out with `/stop`.
+
+All messages sent by the bot, including search pages, command replies, broadcasts, and delivered media, are queued for deletion after 15 minutes. Telegram bots cannot delete messages sent by users in a private chat, so users' own messages are not auto-deleted.
 
 Additional admin controls: `/status` checks process/RTDB and reports channel state; `/forcejoin on` enables the saved gate, `/forcejoin off` disables it without erasing the channel, and `/forcejoin set <channel ID> [join URL]` updates and enables it. `/set_join off` also disables the gate while preserving the saved channel. Render `ADMIN_IDS` values are automatically synchronized into RTDB admins at startup.
 

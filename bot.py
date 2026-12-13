@@ -24,13 +24,17 @@ from telegram.ext import (
 )
 
 LOG = logging.getLogger("mf-series-bot")
-DELETE_AFTER_SECONDS = 600
+DELETE_AFTER_SECONDS = 900
+SEARCH_PAGE_SIZE = 10
+SEARCH_MAX_RESULTS = 500
+SEARCH_SESSION_TTL = 3600
+SEARCH_SESSION_LIMIT = 50
 DEFAULT_START_MESSAGE = (
     "✨ <b>Welcome to MF SERIES BOT</b> ✨\n\n"
     "Your premium series-file finder. Search by series name and choose the file you need.\n\n"
     "📌 <b>How it works</b>\n"
     "Send a series title to search the catalogue. Tap a result to receive the file. "
-    "If membership is required, join the main channel and verify. Delivered files are automatically deleted after 10 minutes.\n\n"
+    "If membership is required, join the main channel and verify. Bot messages and delivered files are automatically deleted after 15 minutes.\n\n"
     "Enjoy your search!"
 )
 DEFAULT_MOVIE_BOT_URL = "https://t.me/mf_movie_bor"
@@ -102,7 +106,7 @@ def query_catalog(db, query: str):
                 item["id"] = item_id
                 found.append(item)
     found.sort(key=lambda item: item.get("title", "").casefold())
-    return found[:20]
+    return found[:SEARCH_MAX_RESULTS]
 
 
 def get_file(db, item_id: str):
@@ -312,16 +316,42 @@ def due_deletions(db):
     now = time.time()
     result = []
     if isinstance(data, dict):
-        for doc_id, item in list(data.items())[:1000]:
+        for doc_id, item in data.items():
             if isinstance(item, dict) and not item.get("done") and float(item.get("delete_at", 0)) <= now:
                 item = dict(item)
                 item["id"] = doc_id
                 result.append(item)
+                if len(result) >= 1000:
+                    break
     return result
 
 
 def finish_deletion(db, doc_id: str) -> None:
-    ref(db, f"deletions/{doc_id}").update({"done": True})
+    ref(db, f"deletions/{doc_id}").delete()
+
+
+async def schedule_message_cleanup(context: ContextTypes.DEFAULT_TYPE, message) -> None:
+    try:
+        await asyncio.to_thread(
+            create_deletion,
+            context.application.bot_data["db"],
+            message.chat_id,
+            message.message_id,
+        )
+    except Exception:
+        LOG.exception("Could not schedule bot message cleanup for %s", message.message_id)
+
+
+async def reply_with_cleanup(message, context: ContextTypes.DEFAULT_TYPE, *args, **kwargs):
+    sent = await message.reply_text(*args, **kwargs)
+    await schedule_message_cleanup(context, sent)
+    return sent
+
+
+async def send_to_chat_with_cleanup(context: ContextTypes.DEFAULT_TYPE, **kwargs):
+    sent = await context.bot.send_message(**kwargs)
+    await schedule_message_cleanup(context, sent)
+    return sent
 
 
 async def require_admin(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool:
@@ -330,7 +360,7 @@ async def require_admin(update: Update, context: ContextTypes.DEFAULT_TYPE) -> b
     if user and await asyncio.to_thread(is_admin, db, user.id):
         return True
     if update.effective_message:
-        await update.effective_message.reply_text("⛔ Admin only.")
+        await reply_with_cleanup(update.effective_message, context, "⛔ Admin only.")
     return False
 
 
@@ -368,11 +398,11 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         keyboard = InlineKeyboardMarkup([[
             InlineKeyboardButton("Movie Bot", url=movie_url, style="success")
         ]])
-    await update.message.reply_text(body, parse_mode=ParseMode.HTML, reply_markup=keyboard)
+    await reply_with_cleanup(update.message, context, body, parse_mode=ParseMode.HTML, reply_markup=keyboard)
 
 
 async def ping_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    await update.message.reply_text("✅ MF SERIES BOT is online and responding.")
+    await reply_with_cleanup(update.message, context, "✅ MF SERIES BOT is online and responding.")
 
 
 async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -381,7 +411,7 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         is_admin, context.application.bot_data["db"], update.effective_user.id
     ):
         text += "\n\n" + admin_help()
-    await update.message.reply_text(text, parse_mode=ParseMode.HTML)
+    await reply_with_cleanup(update.message, context, text, parse_mode=ParseMode.HTML)
 
 
 async def search(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -394,18 +424,57 @@ async def search(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await asyncio.to_thread(record_search, db, query)
     rows = await asyncio.to_thread(query_catalog, db, query)
     if not rows:
-        await update.message.reply_text(f"No files found for <b>{html.escape(query)}</b>.", parse_mode=ParseMode.HTML)
+        await reply_with_cleanup(update.message, context, f"No files found for <b>{html.escape(query)}</b>.", parse_mode=ParseMode.HTML)
         return
-    labels = await asyncio.gather(*(search_button_label(context, db, row) for row in rows))
+    token = create_search_session(context, update.effective_user.id, query, rows)
+    text, keyboard = await make_search_page(context, db, query, rows, token, 0)
+    await reply_with_cleanup(update.message, context, text, parse_mode=ParseMode.HTML, reply_markup=keyboard)
+
+
+def create_search_session(context: ContextTypes.DEFAULT_TYPE, user_id: int, query: str, rows: list) -> str:
+    sessions = context.application.bot_data.setdefault("search_sessions", {})
+    now = time.time()
+    for key, session in list(sessions.items()):
+        if float(session.get("expires_at", 0)) <= now:
+            sessions.pop(key, None)
+    while len(sessions) >= SEARCH_SESSION_LIMIT:
+        sessions.pop(next(iter(sessions)))
+    token = secrets.token_urlsafe(6)
+    sessions[token] = {
+        "user_id": user_id,
+        "query": query,
+        "rows": rows,
+        "expires_at": now + SEARCH_SESSION_TTL,
+    }
+    return token
+
+
+async def make_search_page(context: ContextTypes.DEFAULT_TYPE, db, query: str, rows: list, token: str, offset: int):
+    page_rows = rows[offset:offset + SEARCH_PAGE_SIZE]
+    labels = await asyncio.gather(*(search_button_label(context, db, row) for row in page_rows))
     keyboard = [[InlineKeyboardButton(
         label,
         callback_data=f"file:{row['id']}",
         style="primary",
-    )] for row, label in zip(rows, labels)]
-    await update.message.reply_text(
-        f"Found {len(rows)} result(s) for <b>{html.escape(query)}</b>. Choose a file:",
-        parse_mode=ParseMode.HTML, reply_markup=InlineKeyboardMarkup(keyboard),
+    )] for row, label in zip(page_rows, labels)]
+    nav = []
+    if offset > 0:
+        nav.append(InlineKeyboardButton(
+            "⬅ Previous", callback_data=f"page:{token}:{offset - SEARCH_PAGE_SIZE}", style="primary"
+        ))
+    if offset + SEARCH_PAGE_SIZE < len(rows):
+        nav.append(InlineKeyboardButton(
+            "Next ➡", callback_data=f"page:{token}:{offset + SEARCH_PAGE_SIZE}", style="primary"
+        ))
+    if nav:
+        keyboard.append(nav)
+    page_number = offset // SEARCH_PAGE_SIZE + 1
+    page_count = (len(rows) + SEARCH_PAGE_SIZE - 1) // SEARCH_PAGE_SIZE
+    text = (
+        f"Found {len(rows)} result(s) for <b>{html.escape(query)}</b> "
+        f"(page {page_number}/{page_count}). Choose a file:"
     )
+    return text, InlineKeyboardMarkup(keyboard)
 
 
 def join_keyboard(context: ContextTypes.DEFAULT_TYPE, item_id: str) -> InlineKeyboardMarkup:
@@ -438,12 +507,12 @@ async def send_catalog_file(query, context: ContextTypes.DEFAULT_TYPE, item_id: 
     db = context.application.bot_data["db"]
     item = await asyncio.to_thread(get_file, db, item_id)
     if not item:
-        await query.message.reply_text("That catalogue file is no longer available.")
+        await reply_with_cleanup(query.message, context, "That catalogue file is no longer available.")
         return
     chat_id = query.message.chat_id
     args = {
         "chat_id": chat_id,
-        "caption": f"{item.get('title', 'Series')}\n\nThis file message will be deleted in 10 minutes.",
+        "caption": f"{item.get('title', 'Series')}\n\nThis file message will be deleted in 15 minutes.",
     }
     try:
         kind = item.get("media_type")
@@ -458,36 +527,65 @@ async def send_catalog_file(query, context: ContextTypes.DEFAULT_TYPE, item_id: 
         elif kind == "animation":
             sent = await context.bot.send_animation(animation=item["file_id"], **args)
         else:
-            await query.message.reply_text("Unsupported file type; contact an admin.")
+            await reply_with_cleanup(query.message, context, "Unsupported file type; contact an admin.")
             return
         await asyncio.to_thread(record_delivery, db)
         await asyncio.to_thread(create_deletion, db, chat_id, sent.message_id)
     except TelegramError:
         LOG.exception("Failed sending catalogue document %s", item_id)
-        await query.message.reply_text("Could not send that file. Please tell an admin.")
+        await reply_with_cleanup(query.message, context, "Could not send that file. Please tell an admin.")
 
 
 async def callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     query = update.callback_query
     await asyncio.to_thread(register_user, context.application.bot_data["db"], query.from_user, query.message.chat)
-    await query.answer()
     try:
-        action, item_id = query.data.split(":", 1)
+        action, payload = query.data.split(":", 1)
     except (AttributeError, ValueError):
+        await query.answer()
         return
+    if action == "page":
+        try:
+            token, raw_offset = payload.rsplit(":", 1)
+            offset = max(0, int(raw_offset))
+        except (ValueError, AttributeError):
+            await query.answer("This search page is invalid.", show_alert=True)
+            return
+        session = context.application.bot_data.get("search_sessions", {}).get(token)
+        if not session or float(session.get("expires_at", 0)) <= time.time():
+            await query.answer("Search expired. Send the series name again.", show_alert=True)
+            return
+        if session.get("user_id") != query.from_user.id:
+            await query.answer("This search belongs to another user.", show_alert=True)
+            return
+        await query.answer()
+        try:
+            text, markup = await make_search_page(
+                context, context.application.bot_data["db"], session["query"],
+                session["rows"], token, offset,
+            )
+            await query.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=markup)
+        except TelegramError:
+            LOG.exception("Could not update paginated search results")
+            await reply_with_cleanup(query.message, context, "Could not refresh these results. Search again.")
+        return
+
+    await query.answer()
+    item_id = payload
     if action == "cancel":
-        await query.message.reply_text("File request cancelled.")
+        await reply_with_cleanup(query.message, context, "File request cancelled.")
         return
     if action not in {"file", "check"}:
         return
     db = context.application.bot_data["db"]
     item = await asyncio.to_thread(get_file, db, item_id)
     if not item:
-        await query.message.reply_text("That catalogue file is no longer available.")
+        await reply_with_cleanup(query.message, context, "That catalogue file is no longer available.")
         return
     channel_required = await asyncio.to_thread(force_join_required, db)
     if channel_required and not await user_joined(context, query.from_user.id):
-        await query.message.reply_text(
+        await reply_with_cleanup(
+            query.message, context,
             "Please join the required main channel and then verify your membership.",
             reply_markup=join_keyboard(context, item_id),
         )
@@ -497,19 +595,19 @@ async def callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 async def claim_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not update.effective_chat or update.effective_chat.type != "private":
-        await update.message.reply_text("For security, send the claim command to me in a private chat.")
+        await reply_with_cleanup(update.message, context, "For security, send the claim command to me in a private chat.")
         return
     code = " ".join(context.args).strip()
     app = context.application
     db = app.bot_data["db"]
     lock = app.bot_data["claim_lock"]
     if not code or not secrets.compare_digest(code, app.bot_data.get("setup_code", "")):
-        await update.message.reply_text("Invalid setup code. The first-admin code is shown in Render logs at startup.")
+        await reply_with_cleanup(update.message, context, "Invalid setup code. The first-admin code is shown in Render logs at startup.")
         return
     async with lock:
         if await asyncio.to_thread(count_docs, db, "admins"):
             app.bot_data["setup_code"] = ""
-            await update.message.reply_text("An admin is already configured. Ask an existing admin to add you.")
+            await reply_with_cleanup(update.message, context, "An admin is already configured. Ask an existing admin to add you.")
             return
         user = update.effective_user
         await asyncio.to_thread(
@@ -517,7 +615,7 @@ async def claim_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
             {"user_id": user.id, "added_at": datetime.now(timezone.utc).isoformat(), "role": "owner"},
         )
         app.bot_data["setup_code"] = ""
-    await update.message.reply_text("You are now the owner admin. Use /admin for controls.")
+    await reply_with_cleanup(update.message, context, "You are now the owner admin. Use /admin for controls.")
 
 
 async def add_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -525,10 +623,10 @@ async def add_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         return
     title = " ".join(context.args).strip()
     if not title:
-        await update.message.reply_text("Usage: /add <series title>, then send or forward the file.")
+        await reply_with_cleanup(update.message, context, "Usage: /add <series title>, then send or forward the file.")
         return
     context.user_data["pending_add_title"] = title
-    await update.message.reply_text(
+    await reply_with_cleanup(update.message, context,
         f"Send or forward the authorized file for <b>{html.escape(title)}</b>. "
         "Supported: document, video, audio, animation. /cancel stops.", parse_mode=ParseMode.HTML,
     )
@@ -538,7 +636,7 @@ async def cancel_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     if not await require_admin(update, context):
         return
     context.user_data.pop("pending_add_title", None)
-    await update.message.reply_text("Add cancelled.")
+    await reply_with_cleanup(update.message, context, "Add cancelled.")
 
 
 async def receive_file(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -581,11 +679,11 @@ async def receive_file(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
             )
         except TelegramError:
             LOG.exception("Could not archive uploaded file to storage channel %s", storage_channel)
-            await message.reply_text("Could not copy the file to the configured storage channel; catalogue unchanged.")
+            await reply_with_cleanup(message, context, "Could not copy the file to the configured storage channel; catalogue unchanged.")
             return
     doc_id = await asyncio.to_thread(save_file, db, title, media_type, file_id, user.id, file_size or 0)
     context.user_data.pop("pending_add_title", None)
-    await message.reply_text(f"Added <b>{html.escape(title)}</b> to Firebase catalogue (ID <code>{doc_id}</code>).", parse_mode=ParseMode.HTML)
+    await reply_with_cleanup(message, context, f"Added <b>{html.escape(title)}</b> to Firebase catalogue (ID <code>{doc_id}</code>).", parse_mode=ParseMode.HTML)
 
 
 async def list_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -594,34 +692,34 @@ async def list_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     db = context.application.bot_data["db"]
     rows = await asyncio.to_thread(list_files, db, " ".join(context.args).strip())
     if not rows:
-        await update.message.reply_text("No active catalogue files.")
+        await reply_with_cleanup(update.message, context, "No active catalogue files.")
         return
     lines = [f"<code>{doc_id}</code> · {html.escape(item.get('title', ''))} · {item.get('media_type', '')}" for doc_id, item in rows]
-    await update.message.reply_text("<b>Active catalogue files</b>\n" + "\n".join(lines), parse_mode=ParseMode.HTML)
+    await reply_with_cleanup(update.message, context, "<b>Active catalogue files</b>\n" + "\n".join(lines), parse_mode=ParseMode.HTML)
 
 
 async def delete_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not await require_admin(update, context):
         return
     if not context.args:
-        await update.message.reply_text("Usage: /delete <document ID>")
+        await reply_with_cleanup(update.message, context, "Usage: /delete <document ID>")
         return
     removed = await asyncio.to_thread(deactivate_file, context.application.bot_data["db"], context.args[0])
     if not removed:
-        await update.message.reply_text("Catalogue item not found.")
+        await reply_with_cleanup(update.message, context, "Catalogue item not found.")
         return
-    await update.message.reply_text("Item removed from search.")
+    await reply_with_cleanup(update.message, context, "Item removed from search.")
 
 
 async def set_storage_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not await require_admin(update, context):
         return
     if len(context.args) != 1:
-        await update.message.reply_text("Usage: /set_storage <channel ID or off>")
+        await reply_with_cleanup(update.message, context, "Usage: /set_storage <channel ID or off>")
         return
     value = "" if context.args[0].lower() == "off" else context.args[0]
     await asyncio.to_thread(set_cfg, context.application.bot_data["db"], "storage_channel_id", value)
-    await update.message.reply_text(
+    await reply_with_cleanup(update.message, context,
         "Storage channel disabled." if not value else
         "Storage channel saved. Make the bot an administrator there so it can read channel posts and catalogue forwarded files."
     )
@@ -632,18 +730,18 @@ async def set_start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         return
     text = " ".join(context.args).strip()
     if not text:
-        await update.message.reply_text("Usage: /set_start <welcome text>\nUse /set_start default to restore the default welcome.")
+        await reply_with_cleanup(update.message, context, "Usage: /set_start <welcome text>\nUse /set_start default to restore the default welcome.")
         return
     value = "" if text.casefold() == "default" else text
     await asyncio.to_thread(set_cfg, context.application.bot_data["db"], "start_welcome_text", value)
-    await update.message.reply_text("Default welcome restored." if not value else "Start welcome text updated.")
+    await reply_with_cleanup(update.message, context, "Default welcome restored." if not value else "Start welcome text updated.")
 
 
 async def set_movie_button_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not await require_admin(update, context):
         return
     if len(context.args) != 1:
-        await update.message.reply_text("Usage: /set_movie_button <@username or https://t.me/username or off>")
+        await reply_with_cleanup(update.message, context, "Usage: /set_movie_button <@username or https://t.me/username or off>")
         return
     target = context.args[0].strip()
     if target.casefold() == "off":
@@ -651,77 +749,77 @@ async def set_movie_button_command(update: Update, context: ContextTypes.DEFAULT
     elif target.startswith("@"):
         username = target[1:]
         if not (5 <= len(username) <= 32 and username.isascii() and username.replace("_", "").isalnum()):
-            await update.message.reply_text("That does not look like a valid Telegram username.")
+            await reply_with_cleanup(update.message, context, "That does not look like a valid Telegram username.")
             return
         value = f"https://t.me/{username}"
     elif target.startswith(("https://t.me/", "http://t.me/", "https://telegram.me/")) and target.split("/", 3)[-1]:
         value = target
     else:
-        await update.message.reply_text("Send a Telegram @username, a t.me link, or off.")
+        await reply_with_cleanup(update.message, context, "Send a Telegram @username, a t.me link, or off.")
         return
     await asyncio.to_thread(set_cfg, context.application.bot_data["db"], "movie_button_url", value)
-    await update.message.reply_text("Movie Bot button disabled." if value == "off" else "Green Movie Bot button link updated.")
+    await reply_with_cleanup(update.message, context, "Movie Bot button disabled." if value == "off" else "Green Movie Bot button link updated.")
 
 
 async def set_join_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not await require_admin(update, context):
         return
     if not context.args or len(context.args) not in {1, 2}:
-        await update.message.reply_text("Usage: /set_join <channel ID or off> [Telegram join URL]")
+        await reply_with_cleanup(update.message, context, "Usage: /set_join <channel ID or off> [Telegram join URL]")
         return
     db = context.application.bot_data["db"]
     channel = "" if context.args[0].lower() == "off" else context.args[0]
     url = context.args[1] if len(context.args) == 2 else ""
     if url and not url.startswith(("https://t.me/", "http://t.me/", "https://telegram.me/")):
-        await update.message.reply_text("Join URL must be a Telegram link.")
+        await reply_with_cleanup(update.message, context, "Join URL must be a Telegram link.")
         return
     if not channel:
         await asyncio.to_thread(set_cfg, db, "force_join_enabled", "false")
-        await update.message.reply_text("Force-join is off. Saved channel and link are kept; use /forcejoin on to re-enable.")
+        await reply_with_cleanup(update.message, context, "Force-join is off. Saved channel and link are kept; use /forcejoin on to re-enable.")
         return
     await asyncio.to_thread(set_cfg, db, "force_join_channel_id", channel)
     if url:
         await asyncio.to_thread(set_cfg, db, "force_join_url", url)
     await asyncio.to_thread(set_cfg, db, "force_join_enabled", "true")
-    await update.message.reply_text("Force-join channel saved and enabled. Bot must be admin there to verify membership.")
+    await reply_with_cleanup(update.message, context, "Force-join channel saved and enabled. Bot must be admin there to verify membership.")
 
 
 async def forcejoin_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not await require_admin(update, context):
         return
     if not context.args:
-        await update.message.reply_text("Usage: /forcejoin on | /forcejoin off | /forcejoin set <channel ID> [join URL]")
+        await reply_with_cleanup(update.message, context, "Usage: /forcejoin on | /forcejoin off | /forcejoin set <channel ID> [join URL]")
         return
     db = context.application.bot_data["db"]
     mode = context.args[0].lower()
     if mode == "off":
         await asyncio.to_thread(set_cfg, db, "force_join_enabled", "false")
-        await update.message.reply_text("Force-join is now OFF. Saved channel settings remain available.")
+        await reply_with_cleanup(update.message, context, "Force-join is now OFF. Saved channel settings remain available.")
         return
     if mode == "on":
         channel = await asyncio.to_thread(cfg, db, "force_join_channel_id")
         if not channel:
-            await update.message.reply_text("No force-join channel saved. Use /forcejoin set <channel ID> [join URL] first.")
+            await reply_with_cleanup(update.message, context, "No force-join channel saved. Use /forcejoin set <channel ID> [join URL] first.")
             return
         await asyncio.to_thread(set_cfg, db, "force_join_enabled", "true")
-        await update.message.reply_text(f"Force-join is now ON for {html.escape(channel)}.")
+        await reply_with_cleanup(update.message, context, f"Force-join is now ON for {html.escape(channel)}.")
         return
     if mode == "set":
         if len(context.args) not in {2, 3}:
-            await update.message.reply_text("Usage: /forcejoin set <channel ID> [join URL]")
+            await reply_with_cleanup(update.message, context, "Usage: /forcejoin set <channel ID> [join URL]")
             return
         channel = context.args[1]
         url = context.args[2] if len(context.args) == 3 else ""
         if url and not url.startswith(("https://t.me/", "http://t.me/", "https://telegram.me/")):
-            await update.message.reply_text("Join URL must be a Telegram link.")
+            await reply_with_cleanup(update.message, context, "Join URL must be a Telegram link.")
             return
         await asyncio.to_thread(set_cfg, db, "force_join_channel_id", channel)
         if url:
             await asyncio.to_thread(set_cfg, db, "force_join_url", url)
         await asyncio.to_thread(set_cfg, db, "force_join_enabled", "true")
-        await update.message.reply_text("Force-join channel saved and enabled. Make the bot a channel admin to verify members.")
+        await reply_with_cleanup(update.message, context, "Force-join channel saved and enabled. Make the bot a channel admin to verify members.")
         return
-    await update.message.reply_text("Use /forcejoin on, /forcejoin off, or /forcejoin set <channel ID> [join URL].")
+    await reply_with_cleanup(update.message, context, "Use /forcejoin on, /forcejoin off, or /forcejoin set <channel ID> [join URL].")
 
 
 async def status_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -754,7 +852,7 @@ async def status_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     except Exception:
         LOG.exception("Status check failed")
         text = "Bot process: online\nRealtime Database: unavailable"
-    await update.message.reply_text(text, parse_mode=ParseMode.HTML)
+    await reply_with_cleanup(update.message, context, text, parse_mode=ParseMode.HTML)
 
 
 async def config_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -764,7 +862,7 @@ async def config_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     storage = await asyncio.to_thread(cfg, db, "storage_channel_id", "not set")
     join = await asyncio.to_thread(cfg, db, "force_join_channel_id", "not set")
     url = await asyncio.to_thread(cfg, db, "force_join_url", "not set")
-    await update.message.reply_text(
+    await reply_with_cleanup(update.message, context,
         f"Storage channel ID: <code>{html.escape(storage or 'not set')}</code>\n"
         f"Force-join channel ID: <code>{html.escape(join or 'not set')}</code>\n"
         f"Force-join URL: {html.escape(url or 'not set')}", parse_mode=ParseMode.HTML,
@@ -775,28 +873,28 @@ async def admin_add_command(update: Update, context: ContextTypes.DEFAULT_TYPE) 
     if not await require_admin(update, context):
         return
     if not context.args or not context.args[0].isdigit():
-        await update.message.reply_text("Usage: /admin_add <numeric Telegram user ID>")
+        await reply_with_cleanup(update.message, context, "Usage: /admin_add <numeric Telegram user ID>")
         return
     uid = int(context.args[0])
     await asyncio.to_thread(
         set_admin, context.application.bot_data["db"], uid,
         {"user_id": uid, "added_by": update.effective_user.id, "added_at": datetime.now(timezone.utc).isoformat(), "role": "admin"},
     )
-    await update.message.reply_text(f"Admin {uid} added.")
+    await reply_with_cleanup(update.message, context, f"Admin {uid} added.")
 
 
 async def admin_remove_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not await require_admin(update, context):
         return
     if not context.args or not context.args[0].isdigit():
-        await update.message.reply_text("Usage: /admin_remove <numeric Telegram user ID>")
+        await reply_with_cleanup(update.message, context, "Usage: /admin_remove <numeric Telegram user ID>")
         return
     uid = int(context.args[0])
     if uid == update.effective_user.id:
-        await update.message.reply_text("You cannot remove your own admin access with this command.")
+        await reply_with_cleanup(update.message, context, "You cannot remove your own admin access with this command.")
         return
     await asyncio.to_thread(remove_admin, context.application.bot_data["db"], uid)
-    await update.message.reply_text(f"Admin {uid} removed if present.")
+    await reply_with_cleanup(update.message, context, f"Admin {uid} removed if present.")
 
 
 async def admins_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -804,7 +902,7 @@ async def admins_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         return
     db = context.application.bot_data["db"]
     ids = await asyncio.to_thread(get_admin_ids, db)
-    await update.message.reply_text("Admins: " + (", ".join(ids) or "none"))
+    await reply_with_cleanup(update.message, context, "Admins: " + (", ".join(ids) or "none"))
 
 
 async def stats_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -812,7 +910,7 @@ async def stats_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         return
     db = context.application.bot_data["db"]
     total = await asyncio.to_thread(count_docs, db, "files")
-    await update.message.reply_text(f"Catalogue records: {total}\nDeletion queue is stored in Realtime Database.")
+    await reply_with_cleanup(update.message, context, f"Catalogue records: {total}\nDeletion queue is stored in Realtime Database.")
 
 
 async def broadcast_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -820,33 +918,33 @@ async def broadcast_command(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         return
     text = " ".join(context.args).strip()
     if not text:
-        await update.message.reply_text("Usage: /broadcast <message text>")
+        await reply_with_cleanup(update.message, context, "Usage: /broadcast <message text>")
         return
     db = context.application.bot_data["db"]
     chats = await asyncio.to_thread(user_chat_ids, db)
     sent = failed = 0
     for chat_id in chats:
         try:
-            await context.bot.send_message(chat_id=int(chat_id), text=text)
+            await send_to_chat_with_cleanup(context, chat_id=int(chat_id), text=text)
             sent += 1
         except RetryAfter as exc:
             await asyncio.sleep(float(exc.retry_after) + 1)
             try:
-                await context.bot.send_message(chat_id=int(chat_id), text=text)
+                await send_to_chat_with_cleanup(context, chat_id=int(chat_id), text=text)
                 sent += 1
             except TelegramError:
                 failed += 1
         except TelegramError:
             failed += 1
         await asyncio.sleep(0.05)
-    await update.message.reply_text(f"Broadcast finished. Sent: {sent}; failed: {failed}.")
+    await reply_with_cleanup(update.message, context, f"Broadcast finished. Sent: {sent}; failed: {failed}.")
 
 
 async def stop_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     user = update.effective_user
     if user:
         await asyncio.to_thread(remove_user, context.application.bot_data["db"], user.id)
-    await update.message.reply_text("You have been removed from bot broadcasts. Send /start to opt in again.")
+    await reply_with_cleanup(update.message, context, "You have been removed from bot broadcasts. Send /start to opt in again.")
 
 
 async def deletion_worker(app: Application) -> None:
@@ -936,7 +1034,7 @@ def main() -> None:
     app.add_handler(CommandHandler("admin_remove", admin_remove_command))
     app.add_handler(CommandHandler("admins", admins_command))
     app.add_handler(CommandHandler("stats", stats_command))
-    app.add_handler(CallbackQueryHandler(callbacks, pattern=r"^(file|check|cancel):"))
+    app.add_handler(CallbackQueryHandler(callbacks, pattern=r"^(file|check|cancel|page):"))
     app.add_handler(MessageHandler(filters.Document.ALL | filters.VIDEO | filters.AUDIO | filters.ANIMATION, receive_file))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, search))
     LOG.info("Starting MF SERIES BOT with Firebase Realtime Database catalogue")
