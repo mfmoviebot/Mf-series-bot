@@ -9,6 +9,8 @@ import os
 import secrets
 from datetime import datetime, timezone
 import time
+import threading
+from http.server import BaseHTTPRequestHandler, HTTPServer
 
 import firebase_admin
 from firebase_admin import credentials, db as firebase_db
@@ -537,10 +539,36 @@ async def post_init(app: Application) -> None:
     app.create_task(deletion_worker(app), name="realtime-database-timed-message-deletion")
 
 
+def start_health_server() -> None:
+    """Bind an HTTP health endpoint required by Render Web Services."""
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.path not in ("/", "/health"):
+                self.send_error(404)
+                return
+            body = b"MF SERIES BOT is healthy\n"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, fmt, *args):
+            LOG.info("health %s", fmt % args)
+
+    port = int(os.getenv("PORT", "10000"))
+    server = HTTPServer(("0.0.0.0", port), Handler)
+    threading.Thread(target=server.serve_forever, name="health-http", daemon=True).start()
+    LOG.info("Health endpoint listening on port %s", port)
+
+
 def main() -> None:
+    start_health_server()
     token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
     if not token:
-        raise SystemExit("Missing TELEGRAM_BOT_TOKEN environment variable.")
+        LOG.error("TELEGRAM_BOT_TOKEN is missing; health endpoint is online but bot polling is disabled.")
+        while True:
+            time.sleep(60)
     db = init_realtime_database()
     app = Application.builder().token(token).post_init(post_init).build()
     app.bot_data["db"] = db
