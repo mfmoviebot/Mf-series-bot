@@ -217,7 +217,6 @@ async def deliver_file(query, context: ContextTypes.DEFAULT_TYPE, file_id: int) 
                 "INSERT INTO delivery_deletions(chat_id,message_id,delete_at) VALUES(?,?,?)",
                 (chat_id, sent.message_id, delete_at),
             )
-        await query.answer("File sent. It will be deleted in 10 minutes.", show_alert=True)
     except TelegramError:
         LOG.exception("File delivery failed for catalogue item %s", file_id)
         await query.message.reply_text("Could not send that file. Please tell an admin.")
