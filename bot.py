@@ -15,8 +15,8 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 import firebase_admin
 from firebase_admin import credentials, db as firebase_db
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
-from telegram.constants import ParseMode
-from telegram.error import TelegramError
+from telegram.constants import ChatAction, ParseMode
+from telegram.error import TelegramError, RetryAfter
 from telegram.ext import (
     Application, CallbackQueryHandler, CommandHandler, ContextTypes,
     MessageHandler, filters,
@@ -124,6 +124,48 @@ def count_docs(db, collection: str) -> int:
     return len(data) if isinstance(data, dict) else 0
 
 
+def seed_render_admins(db) -> int:
+    """Seed allowlisted numeric Telegram IDs configured in Render ADMIN_IDS."""
+    added = 0
+    for part in os.getenv("ADMIN_IDS", "").split(","):
+        value = part.strip()
+        if not value.isdigit():
+            continue
+        user_id = int(value)
+        if ref(db, f"admins/{user_id}").get() is None:
+            ref(db, f"admins/{user_id}").set({
+                "user_id": user_id,
+                "role": "owner",
+                "source": "render_env",
+                "added_at": datetime.now(timezone.utc).isoformat(),
+            })
+            added += 1
+    return added
+
+
+def register_user(db, user, chat) -> None:
+    if not user or not chat or chat.type != "private":
+        return
+    ref(db, f"users/{user.id}").set({
+        "user_id": user.id,
+        "chat_id": chat.id,
+        "username": user.username or "",
+        "first_name": user.first_name or "",
+        "last_active": datetime.now(timezone.utc).isoformat(),
+    })
+
+
+def user_chat_ids(db):
+    data = ref(db, "users").get() or {}
+    if not isinstance(data, dict):
+        return []
+    return [item.get("chat_id", int(uid)) for uid, item in data.items() if isinstance(item, dict)]
+
+
+def remove_user(db, user_id: int) -> None:
+    ref(db, f"users/{user_id}").delete()
+
+
 def set_admin(db, user_id: int, details: dict) -> None:
     ref(db, f"admins/{user_id}").set(details)
 
@@ -189,21 +231,27 @@ def admin_help() -> str:
         "/cancel — cancel pending add\n"
         "/list [keyword] — list active catalogue files\n"
         "/delete &lt;document ID&gt; — remove a file from search\n"
-        "/set_storage &lt;channel ID or off&gt; — archive incoming files to a channel\n"
-        "/set_join &lt;channel ID or off&gt; [join URL] — force-join configuration\n"
+        "/set_storage or /dbchannel &lt;channel ID or off&gt; — file archive channel\n"
+        "/set_join or /forcejoin &lt;channel ID or off&gt; [join URL]\n"
+        "/broadcast &lt;message&gt; — send to users who started the bot\n"
         "/config — show non-secret settings\n"
         "/admin_add &lt;Telegram user ID&gt; /admin_remove &lt;ID&gt;\n"
-        "/admins /stats"
+        "/admins /stats /ping; users can /stop to opt out"
     )
 
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    await asyncio.to_thread(register_user, context.application.bot_data["db"], update.effective_user, update.effective_chat)
     await update.message.reply_text(
         "<b>Welcome to MF SERIES BOT</b>\n\nSend a series title to search the catalogue. "
         "Choose an inline button to request a file. If required, join the main channel first. "
         "Delivered file messages are scheduled for deletion after 10 minutes.",
         parse_mode=ParseMode.HTML,
     )
+
+
+async def ping_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    await update.message.reply_text("✅ MF SERIES BOT is online and responding.")
 
 
 async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -216,6 +264,8 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
 
 
 async def search(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    await asyncio.to_thread(register_user, context.application.bot_data["db"], update.effective_user, update.effective_chat)
+    await context.bot.send_chat_action(chat_id=update.effective_chat.id, action=ChatAction.TYPING)
     query = (update.message.text or "").strip()
     if not query or query.startswith("/"):
         return
@@ -271,6 +321,8 @@ async def send_catalog_file(query, context: ContextTypes.DEFAULT_TYPE, item_id: 
     }
     try:
         kind = item.get("media_type")
+        action = ChatAction.UPLOAD_VIDEO if kind in {"video", "animation"} else ChatAction.UPLOAD_DOCUMENT
+        await context.bot.send_chat_action(chat_id=chat_id, action=action)
         if kind == "document":
             sent = await context.bot.send_document(document=item["file_id"], **args)
         elif kind == "video":
@@ -290,6 +342,7 @@ async def send_catalog_file(query, context: ContextTypes.DEFAULT_TYPE, item_id: 
 
 async def callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     query = update.callback_query
+    await asyncio.to_thread(register_user, context.application.bot_data["db"], query.from_user, query.message.chat)
     await query.answer()
     try:
         action, item_id = query.data.split(":", 1)
@@ -512,6 +565,40 @@ async def stats_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     await update.message.reply_text(f"Catalogue records: {total}\nDeletion queue is stored in Realtime Database.")
 
 
+async def broadcast_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not await require_admin(update, context):
+        return
+    text = " ".join(context.args).strip()
+    if not text:
+        await update.message.reply_text("Usage: /broadcast <message text>")
+        return
+    db = context.application.bot_data["db"]
+    chats = await asyncio.to_thread(user_chat_ids, db)
+    sent = failed = 0
+    for chat_id in chats:
+        try:
+            await context.bot.send_message(chat_id=int(chat_id), text=text)
+            sent += 1
+        except RetryAfter as exc:
+            await asyncio.sleep(float(exc.retry_after) + 1)
+            try:
+                await context.bot.send_message(chat_id=int(chat_id), text=text)
+                sent += 1
+            except TelegramError:
+                failed += 1
+        except TelegramError:
+            failed += 1
+        await asyncio.sleep(0.05)
+    await update.message.reply_text(f"Broadcast finished. Sent: {sent}; failed: {failed}.")
+
+
+async def stop_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    user = update.effective_user
+    if user:
+        await asyncio.to_thread(remove_user, context.application.bot_data["db"], user.id)
+    await update.message.reply_text("You have been removed from bot broadcasts. Send /start to opt in again.")
+
+
 async def deletion_worker(app: Application) -> None:
     db = app.bot_data["db"]
     while True:
@@ -570,10 +657,14 @@ def main() -> None:
         while True:
             time.sleep(60)
     db = init_realtime_database()
+    seeded = seed_render_admins(db)
+    if seeded:
+        LOG.info("Seeded %d admin ID(s) from Render ADMIN_IDS", seeded)
     app = Application.builder().token(token).post_init(post_init).build()
     app.bot_data["db"] = db
     app.bot_data["claim_lock"] = asyncio.Lock()
     app.add_handler(CommandHandler("start", start))
+    app.add_handler(CommandHandler("ping", ping_command))
     app.add_handler(CommandHandler("help", help_command))
     app.add_handler(CommandHandler("admin", help_command))
     app.add_handler(CommandHandler("claim", claim_command))
@@ -582,7 +673,11 @@ def main() -> None:
     app.add_handler(CommandHandler("list", list_command))
     app.add_handler(CommandHandler("delete", delete_command))
     app.add_handler(CommandHandler("set_storage", set_storage_command))
+    app.add_handler(CommandHandler("dbchannel", set_storage_command))
     app.add_handler(CommandHandler("set_join", set_join_command))
+    app.add_handler(CommandHandler("forcejoin", set_join_command))
+    app.add_handler(CommandHandler("broadcast", broadcast_command))
+    app.add_handler(CommandHandler("stop", stop_command))
     app.add_handler(CommandHandler("config", config_command))
     app.add_handler(CommandHandler("admin_add", admin_add_command))
     app.add_handler(CommandHandler("admin_remove", admin_remove_command))

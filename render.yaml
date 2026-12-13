@@ -13,5 +13,7 @@ services:
         sync: false
       - key: FIREBASE_DATABASE_URL
         value: https://mf-series-bot-db-default-rtdb.firebaseio.com
+      - key: ADMIN_IDS
+        sync: false
       - key: LOG_LEVEL
         value: INFO

@@ -1,29 +1,34 @@
 # MF SERIES BOT
 
-A Telegram series-file catalogue bot using Firebase Realtime Database (RTDB) for its catalogue, admin list, channel settings, and timed deletion queue. It runs as a Render Web Service with a small `/health` endpoint while Telegram bot polling runs in the same process.
+Python Telegram catalogue bot using Firebase Realtime Database. It supports title search, inline file choices, force-join verification, file delivery with a 10-minute deletion, user broadcasts, and a Render health endpoint.
 
-Only add/share files you own or are authorized to distribute.
+Only share media you own or are authorized to distribute.
 
-## Firebase and Render setup
+## Render/Firebase
 
-1. In Firebase Console, create/select the project and create a **Realtime Database**. Copy its Database URL (this project currently reports `https://mf-series-bot-db-default-rtdb.firebaseio.com`).
-2. Open **Project settings → Service accounts → Firebase Admin SDK → Generate new private key**. This downloads the service-account JSON. Keep it secret.
-3. In Render, set `TELEGRAM_BOT_TOKEN`, `FIREBASE_SERVICE_ACCOUNT_JSON` (the full JSON contents), and `FIREBASE_DATABASE_URL` as environment values; keep the service-account JSON secret. The Render Blueprint declares these settings.
-4. Deploy the Web Service. Its first startup prints a one-time owner claim code in Render logs. Privately DM `/claim <code>` to the bot.
+Render variables: `TELEGRAM_BOT_TOKEN`, `FIREBASE_SERVICE_ACCOUNT_JSON` (secret), `FIREBASE_DATABASE_URL`, and `ADMIN_IDS` (comma-separated Telegram IDs). First startup imports the listed IDs into `/admins` in Realtime Database. The Firebase service-account JSON is not stored in the repository. Telegram API ID/hash are not needed for Bot API operations.
 
-The service-account JSON is needed for secure Firebase Admin access; the RTDB URL identifies the database. Neither should be committed to GitHub. Telegram API ID/hash are not needed for Bot API workflows. If the Telegram token has not been entered, Render's health endpoint stays up but bot polling remains disabled until it is added.
+The worker listens on Render's `PORT` with `/health`. Search shows a typing indicator, and document/video/animation delivery shows an upload action. `/ping` confirms the Telegram bot is responding. Without a Telegram token, the HTTP health endpoint remains active but polling is disabled.
 
-## Bot commands
+## User commands
 
-- `/claim <code>` — first admin setup
-- `/add <series title>` — then send/forward an authorized document, video, audio, or animation
-- `/cancel` — cancel pending add
-- `/list [keyword]` — list active catalogue files
-- `/delete <database key>` — hide a file from search
-- `/set_storage <channel ID or off>` — archive uploads to an optional Telegram channel
-- `/set_join <channel ID or off> [join URL]` — force-join channel configuration
-- `/config` — show channel settings
-- `/admin_add <numeric user ID>` / `/admin_remove <numeric user ID>` — manage admins
-- `/admins`, `/stats`, `/admin`, `/help`
+- `/start` — start/opt into bot and broadcasts
+- `/ping` — confirm bot is online
+- `/stop` — opt out of broadcast messages
+- Send a series title — search catalogue and choose a result button
 
-Paths: `/files`, `/admins`, `/config`, and `/deletions`. Search scans up to 3,000 records for case-insensitive substring matching. Timed deletion is best-effort, scheduled for 10 minutes after delivery.
+## Admin commands
+
+- `/admin` or `/help` — command help
+- `/claim <one-time code>` — optional first-admin setup if no Render `ADMIN_IDS` is configured
+- `/add <series title>` — then send/forward a document, video, audio, or animation; upload is stored in `/files` in RTDB automatically
+- `/cancel`
+- `/list [keyword]`
+- `/delete <RTDB key>`
+- `/set_storage <channel ID or off>` or `/dbchannel <channel ID or off>` — configure database/archive channel; bot must be able to post there
+- `/set_join <channel ID or off> [join URL]` or `/forcejoin ...` — required channel; bot must be admin to verify membership
+- `/broadcast <text>` — send to users who have started the bot
+- `/admin_add <Telegram user ID>` / `/admin_remove <ID>`
+- `/admins`, `/config`, `/stats`
+
+Private users are recorded under `/users`; catalogue entries, config, admins, and deletion jobs are stored under `/files`, `/config`, `/admins`, and `/deletions`. RTDB title search scans up to 3,000 records. Broadcast users can opt out with `/stop`.
