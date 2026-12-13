@@ -66,6 +66,12 @@ def set_cfg(db, key: str, value: str) -> None:
     ref(db, f"config/{key}").set(value)
 
 
+def force_join_required(db) -> bool:
+    channel = cfg(db, "force_join_channel_id")
+    enabled = cfg(db, "force_join_enabled", "true" if channel else "false").lower()
+    return bool(channel) and enabled in {"1", "true", "yes", "on"}
+
+
 def admin_exists(db, user_id: int) -> bool:
     return ref(db, f"admins/{user_id}").get() is not None
 
@@ -231,12 +237,13 @@ def admin_help() -> str:
         "/cancel — cancel pending add\n"
         "/list [keyword] — list active catalogue files\n"
         "/delete &lt;document ID&gt; — remove a file from search\n"
+        "/set_join &lt;channel ID&gt; [join URL] — set the required channel\n"
+        "/forcejoin on|off|set &lt;channel ID&gt; [join URL] — toggle/configure join gate\n"
         "/set_storage or /dbchannel &lt;channel ID or off&gt; — file archive channel\n"
-        "/set_join or /forcejoin &lt;channel ID or off&gt; [join URL]\n"
         "/broadcast &lt;message&gt; — send to users who started the bot\n"
-        "/config — show non-secret settings\n"
+        "/config /status — inspect settings and bot/database health\n"
         "/admin_add &lt;Telegram user ID&gt; /admin_remove &lt;ID&gt;\n"
-        "/admins /stats /ping; users can /stop to opt out"
+        "/admins /stats; users can /stop to opt out"
     )
 
 
@@ -296,7 +303,7 @@ def join_keyboard(context: ContextTypes.DEFAULT_TYPE, item_id: str) -> InlineKey
 async def user_joined(context: ContextTypes.DEFAULT_TYPE, user_id: int) -> bool:
     db = context.application.bot_data["db"]
     channel = cfg(db, "force_join_channel_id")
-    if not channel:
+    if not await asyncio.to_thread(force_join_required, db):
         return True
     try:
         member = await context.bot.get_chat_member(chat_id=channel, user_id=user_id)
@@ -355,8 +362,8 @@ async def callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not item:
         await query.message.reply_text("That catalogue file is no longer available.")
         return
-    channel = cfg(db, "force_join_channel_id")
-    if channel and not await user_joined(context, query.from_user.id):
+    channel_required = await asyncio.to_thread(force_join_required, db)
+    if channel_required and not await user_joined(context, query.from_user.id):
         await query.message.reply_text(
             "Please join the required main channel and then verify your membership.",
             reply_markup=join_keyboard(context, item_id),
@@ -496,15 +503,76 @@ async def set_join_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     if url and not url.startswith(("https://t.me/", "http://t.me/", "https://telegram.me/")):
         await update.message.reply_text("Join URL must be a Telegram link.")
         return
+    if not channel:
+        await asyncio.to_thread(set_cfg, db, "force_join_enabled", "false")
+        await update.message.reply_text("Force-join is off. Saved channel and link are kept; use /forcejoin on to re-enable.")
+        return
     await asyncio.to_thread(set_cfg, db, "force_join_channel_id", channel)
     if url:
         await asyncio.to_thread(set_cfg, db, "force_join_url", url)
-    if not channel:
-        await asyncio.to_thread(set_cfg, db, "force_join_url", "")
-    await update.message.reply_text(
-        "Force-join disabled." if not channel else
-        "Force-join channel saved. Add the bot as channel administrator so it can verify membership."
-    )
+    await asyncio.to_thread(set_cfg, db, "force_join_enabled", "true")
+    await update.message.reply_text("Force-join channel saved and enabled. Bot must be admin there to verify membership.")
+
+
+async def forcejoin_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not await require_admin(update, context):
+        return
+    if not context.args:
+        await update.message.reply_text("Usage: /forcejoin on | /forcejoin off | /forcejoin set <channel ID> [join URL]")
+        return
+    db = context.application.bot_data["db"]
+    mode = context.args[0].lower()
+    if mode == "off":
+        await asyncio.to_thread(set_cfg, db, "force_join_enabled", "false")
+        await update.message.reply_text("Force-join is now OFF. Saved channel settings remain available.")
+        return
+    if mode == "on":
+        channel = await asyncio.to_thread(cfg, db, "force_join_channel_id")
+        if not channel:
+            await update.message.reply_text("No force-join channel saved. Use /forcejoin set <channel ID> [join URL] first.")
+            return
+        await asyncio.to_thread(set_cfg, db, "force_join_enabled", "true")
+        await update.message.reply_text(f"Force-join is now ON for {html.escape(channel)}.")
+        return
+    if mode == "set":
+        if len(context.args) not in {2, 3}:
+            await update.message.reply_text("Usage: /forcejoin set <channel ID> [join URL]")
+            return
+        channel = context.args[1]
+        url = context.args[2] if len(context.args) == 3 else ""
+        if url and not url.startswith(("https://t.me/", "http://t.me/", "https://telegram.me/")):
+            await update.message.reply_text("Join URL must be a Telegram link.")
+            return
+        await asyncio.to_thread(set_cfg, db, "force_join_channel_id", channel)
+        if url:
+            await asyncio.to_thread(set_cfg, db, "force_join_url", url)
+        await asyncio.to_thread(set_cfg, db, "force_join_enabled", "true")
+        await update.message.reply_text("Force-join channel saved and enabled. Make the bot a channel admin to verify members.")
+        return
+    await update.message.reply_text("Use /forcejoin on, /forcejoin off, or /forcejoin set <channel ID> [join URL].")
+
+
+async def status_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not await require_admin(update, context):
+        return
+    db = context.application.bot_data["db"]
+    try:
+        force_enabled = await asyncio.to_thread(force_join_required, db)
+        channel = await asyncio.to_thread(cfg, db, "force_join_channel_id", "not set")
+        storage = await asyncio.to_thread(cfg, db, "storage_channel_id", "not set")
+        files = await asyncio.to_thread(count_docs, db, "files")
+        users = await asyncio.to_thread(count_docs, db, "users")
+        text = (
+            "<b>MF SERIES BOT status</b>\n"
+            "Bot process: online\nRealtime Database: connected\n"
+            f"Catalogue records: {files}\nRegistered private users: {users}\n"
+            f"Force join: {'ON' if force_enabled else 'OFF'} ({html.escape(channel or 'not set')})\n"
+            f"Database/archive channel: {html.escape(storage or 'not set')}"
+        )
+    except Exception:
+        LOG.exception("Status check failed")
+        text = "Bot process: online\nRealtime Database: unavailable"
+    await update.message.reply_text(text, parse_mode=ParseMode.HTML)
 
 
 async def config_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -675,7 +743,8 @@ def main() -> None:
     app.add_handler(CommandHandler("set_storage", set_storage_command))
     app.add_handler(CommandHandler("dbchannel", set_storage_command))
     app.add_handler(CommandHandler("set_join", set_join_command))
-    app.add_handler(CommandHandler("forcejoin", set_join_command))
+    app.add_handler(CommandHandler("forcejoin", forcejoin_command))
+    app.add_handler(CommandHandler("status", status_command))
     app.add_handler(CommandHandler("broadcast", broadcast_command))
     app.add_handler(CommandHandler("stop", stop_command))
     app.add_handler(CommandHandler("config", config_command))
