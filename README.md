@@ -25,7 +25,9 @@ The worker listens on Render's `PORT` with `/health`. Search shows a typing indi
 - `/cancel`
 - `/list [keyword]`
 - `/delete <RTDB key>`
-- `/set_storage <channel ID or off>` or `/dbchannel <channel ID or off>` — configure database/archive channel; bot must be able to post there
+- `/set_storage <channel ID or off>` or `/dbchannel <channel ID or off>` — configure database/archive channel; bot must be an administrator there to receive posts. Forward/upload files directly into this channel to auto-add them to RTDB; caption is used as title, otherwise the filename is used
+- `/set_start <welcome text>` — change the welcome copy shown by `/start`; `/set_start default` restores the default
+- `/set_movie_button <@username or Telegram link or off>` — change or disable the green `Movie Bot` button shown by `/start`; defaults to `@mf_movie_bor`
 - `/set_join <channel ID or off> [join URL]` or `/forcejoin ...` — required channel; bot must be admin to verify membership
 - `/broadcast <text>` — send to users who have started the bot
 - `/admin_add <Telegram user ID>` / `/admin_remove <ID>`
@@ -37,4 +39,4 @@ Additional admin controls: `/status` checks process/RTDB and reports channel sta
 
 `/status` also reports unique private users, total and active files, total searches, files received, files delivered, `/start` uses, force-join/storage settings, and the five most searched normalized terms. Counters/rankings are kept under `/stats` in RTDB.
 
-Inline controls use Telegram Bot API 9.4 styles: result choices and membership verification are blue (`primary`), channel join is green (`success`), and cancel is red (`danger`). The `style` field was added in the official Bot API 9.4 changelog.
+Inline controls use Telegram Bot API 9.4 styles: result choices and membership verification are blue (`primary`), channel join and the start-page `Movie Bot` button are green (`success`), and cancel is red (`danger`). Search-result buttons display `[file size] filename` (for example, `[155MB] Marco_2024`); older records have their Telegram file size fetched and cached on first search. The `style` field was added in the official Bot API 9.4 changelog.

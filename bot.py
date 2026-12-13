@@ -25,6 +25,15 @@ from telegram.ext import (
 
 LOG = logging.getLogger("mf-series-bot")
 DELETE_AFTER_SECONDS = 600
+DEFAULT_START_MESSAGE = (
+    "✨ <b>Welcome to MF SERIES BOT</b> ✨\n\n"
+    "Your premium series-file finder. Search by series name and choose the file you need.\n\n"
+    "📌 <b>How it works</b>\n"
+    "Send a series title to search the catalogue. Tap a result to receive the file. "
+    "If membership is required, join the main channel and verify. Delivered files are automatically deleted after 10 minutes.\n\n"
+    "Enjoy your search!"
+)
+DEFAULT_MOVIE_BOT_URL = "https://t.me/mf_movie_bor"
 
 
 FIREBASE_APP = None
@@ -101,18 +110,64 @@ def get_file(db, item_id: str):
     return item if isinstance(item, dict) and item.get("active", True) else None
 
 
-def save_file(db, title: str, media_type: str, file_id: str, added_by: int) -> str:
+def save_file(db, title: str, media_type: str, file_id: str, added_by: int, file_size: int = 0) -> str:
     item_ref = ref(db, "files").push()
     item_ref.set({
         "title": title,
         "media_type": media_type,
         "file_id": file_id,
+        "file_size": int(file_size or 0),
         "added_by": added_by,
         "created_at": datetime.now(timezone.utc).isoformat(),
         "active": True,
     })
     increment_counter(db, "total_file_receives")
     return item_ref.key
+
+
+def file_id_exists(db, file_id: str) -> bool:
+    """Avoid cataloguing the same Telegram file twice when it is forwarded again."""
+    data = ref(db, "files").get() or {}
+    if not isinstance(data, dict):
+        return False
+    return any(isinstance(item, dict) and item.get("file_id") == file_id for item in data.values())
+
+
+def message_media(message):
+    if message.document:
+        return "document", message.document.file_id, message.document.file_name, message.document.file_size
+    if message.video:
+        return "video", message.video.file_id, message.video.file_name, message.video.file_size
+    if message.audio:
+        return "audio", message.audio.file_id, message.audio.file_name, message.audio.file_size
+    if message.animation:
+        return "animation", message.animation.file_id, message.animation.file_name, message.animation.file_size
+    return None, None, None, 0
+
+
+def format_file_size(size: int) -> str:
+    if not size or size < 0:
+        return "?"
+    value = float(size)
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if value < 1000 or unit == "TB":
+            return f"{value:.0f}{unit}" if unit == "B" else f"{value:.0f}{unit}"
+        value /= 1000
+    return "?"
+
+
+async def search_button_label(context: ContextTypes.DEFAULT_TYPE, db, row: dict) -> str:
+    size = int(row.get("file_size", 0) or 0)
+    if not size:
+        try:
+            remote_file = await context.bot.get_file(row["file_id"])
+            size = int(remote_file.file_size or 0)
+            if size and row.get("id"):
+                await asyncio.to_thread(ref(db, f"files/{row['id']}").update, {"file_size": size})
+        except TelegramError:
+            LOG.info("Could not retrieve size for catalogue item %s", row.get("id"))
+    title = str(row.get("title", "File")).replace("\n", " ").strip()
+    return f"[{format_file_size(size)}] {title}"[:64]
 
 
 def list_files(db, keyword: str = ""):
@@ -290,6 +345,8 @@ def admin_help() -> str:
         "/set_join &lt;channel ID&gt; [join URL] — set the required channel\n"
         "/forcejoin on|off|set &lt;channel ID&gt; [join URL] — toggle/configure join gate\n"
         "/set_storage or /dbchannel &lt;channel ID or off&gt; — file archive channel\n"
+        "/set_start &lt;welcome text|default&gt; — edit the /start welcome message\n"
+        "/set_movie_button &lt;@username or Telegram link or off&gt; — edit the green Movie Bot button\n"
         "/broadcast &lt;message&gt; — send to users who started the bot\n"
         "/config /status — inspect settings and bot/database health\n"
         "/admin_add &lt;Telegram user ID&gt; /admin_remove &lt;ID&gt;\n"
@@ -301,12 +358,17 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     db = context.application.bot_data["db"]
     await asyncio.to_thread(register_user, db, update.effective_user, update.effective_chat)
     await asyncio.to_thread(record_start, db)
-    await update.message.reply_text(
-        "<b>Welcome to MF SERIES BOT</b>\n\nSend a series title to search the catalogue. "
-        "Choose an inline button to request a file. If required, join the main channel first. "
-        "Delivered file messages are scheduled for deletion after 10 minutes.",
-        parse_mode=ParseMode.HTML,
+    welcome = await asyncio.to_thread(cfg, db, "start_welcome_text", "")
+    movie_url = await asyncio.to_thread(cfg, db, "movie_button_url", DEFAULT_MOVIE_BOT_URL)
+    body = DEFAULT_START_MESSAGE if not welcome else (
+        "✨ <b>Welcome to MF SERIES BOT</b> ✨\n\n" + html.escape(welcome)
     )
+    keyboard = None
+    if movie_url and movie_url.lower() != "off":
+        keyboard = InlineKeyboardMarkup([[
+            InlineKeyboardButton("Movie Bot", url=movie_url, style="success")
+        ]])
+    await update.message.reply_text(body, parse_mode=ParseMode.HTML, reply_markup=keyboard)
 
 
 async def ping_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -334,11 +396,12 @@ async def search(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not rows:
         await update.message.reply_text(f"No files found for <b>{html.escape(query)}</b>.", parse_mode=ParseMode.HTML)
         return
+    labels = await asyncio.gather(*(search_button_label(context, db, row) for row in rows))
     keyboard = [[InlineKeyboardButton(
-        f"{row.get('title', 'Series')} · {row.get('media_type', 'file')}",
+        label,
         callback_data=f"file:{row['id']}",
         style="primary",
-    )] for row in rows]
+    )] for row, label in zip(rows, labels)]
     await update.message.reply_text(
         f"Found {len(rows)} result(s) for <b>{html.escape(query)}</b>. Choose a file:",
         parse_mode=ParseMode.HTML, reply_markup=InlineKeyboardMarkup(keyboard),
@@ -479,26 +542,39 @@ async def cancel_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
 
 
 async def receive_file(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    title = context.user_data.get("pending_add_title")
-    user = update.effective_user
     db = context.application.bot_data["db"]
+    message = update.effective_message
+    media_type, file_id, file_name, file_size = message_media(message)
+    if not file_id:
+        return
+
+    storage_channel = cfg(db, "storage_channel_id")
+    if storage_channel and str(message.chat_id) == storage_channel:
+        # The bot must be an administrator in the archive channel to receive
+        # channel_post updates. Ignore the bot's own /add copy messages.
+        if message.from_user and message.from_user.is_bot:
+            return
+        if file_id in context.application.bot_data.setdefault("archive_copy_ids", set()):
+            return
+        if await asyncio.to_thread(file_id_exists, db, file_id):
+            LOG.info("Skipped duplicate archive file post in %s", storage_channel)
+            return
+        title = (message.caption or "").strip()
+        if not title and file_name:
+            title = os.path.splitext(file_name)[0].strip()
+        if not title:
+            title = "Untitled file"
+        added_by = message.from_user.id if message.from_user else 0
+        doc_id = await asyncio.to_thread(save_file, db, title, media_type, file_id, added_by, file_size or 0)
+        LOG.info("Catalogued file forwarded to archive channel %s as %s", storage_channel, doc_id)
+        return
+
+    title = (context.user_data or {}).get("pending_add_title")
+    user = update.effective_user
     if not title or not user or not await asyncio.to_thread(is_admin, db, user.id):
         return
-    message = update.effective_message
-    media_type, file_id = None, None
-    if message.document:
-        media_type, file_id = "document", message.document.file_id
-    elif message.video:
-        media_type, file_id = "video", message.video.file_id
-    elif message.audio:
-        media_type, file_id = "audio", message.audio.file_id
-    elif message.animation:
-        media_type, file_id = "animation", message.animation.file_id
-    if not file_id:
-        await message.reply_text("Unsupported file type. Send a document, video, audio, or animation.")
-        return
-    storage_channel = cfg(db, "storage_channel_id")
     if storage_channel:
+        context.application.bot_data.setdefault("archive_copy_ids", set()).add(file_id)
         try:
             await context.bot.copy_message(
                 chat_id=storage_channel, from_chat_id=message.chat_id, message_id=message.message_id
@@ -507,7 +583,7 @@ async def receive_file(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
             LOG.exception("Could not archive uploaded file to storage channel %s", storage_channel)
             await message.reply_text("Could not copy the file to the configured storage channel; catalogue unchanged.")
             return
-    doc_id = await asyncio.to_thread(save_file, db, title, media_type, file_id, user.id)
+    doc_id = await asyncio.to_thread(save_file, db, title, media_type, file_id, user.id, file_size or 0)
     context.user_data.pop("pending_add_title", None)
     await message.reply_text(f"Added <b>{html.escape(title)}</b> to Firebase catalogue (ID <code>{doc_id}</code>).", parse_mode=ParseMode.HTML)
 
@@ -547,8 +623,44 @@ async def set_storage_command(update: Update, context: ContextTypes.DEFAULT_TYPE
     await asyncio.to_thread(set_cfg, context.application.bot_data["db"], "storage_channel_id", value)
     await update.message.reply_text(
         "Storage channel disabled." if not value else
-        "Storage channel saved. Add the bot there with permission to post messages."
+        "Storage channel saved. Make the bot an administrator there so it can read channel posts and catalogue forwarded files."
     )
+
+
+async def set_start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not await require_admin(update, context):
+        return
+    text = " ".join(context.args).strip()
+    if not text:
+        await update.message.reply_text("Usage: /set_start <welcome text>\nUse /set_start default to restore the default welcome.")
+        return
+    value = "" if text.casefold() == "default" else text
+    await asyncio.to_thread(set_cfg, context.application.bot_data["db"], "start_welcome_text", value)
+    await update.message.reply_text("Default welcome restored." if not value else "Start welcome text updated.")
+
+
+async def set_movie_button_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not await require_admin(update, context):
+        return
+    if len(context.args) != 1:
+        await update.message.reply_text("Usage: /set_movie_button <@username or https://t.me/username or off>")
+        return
+    target = context.args[0].strip()
+    if target.casefold() == "off":
+        value = "off"
+    elif target.startswith("@"):
+        username = target[1:]
+        if not (5 <= len(username) <= 32 and username.isascii() and username.replace("_", "").isalnum()):
+            await update.message.reply_text("That does not look like a valid Telegram username.")
+            return
+        value = f"https://t.me/{username}"
+    elif target.startswith(("https://t.me/", "http://t.me/", "https://telegram.me/")) and target.split("/", 3)[-1]:
+        value = target
+    else:
+        await update.message.reply_text("Send a Telegram @username, a t.me link, or off.")
+        return
+    await asyncio.to_thread(set_cfg, context.application.bot_data["db"], "movie_button_url", value)
+    await update.message.reply_text("Movie Bot button disabled." if value == "off" else "Green Movie Bot button link updated.")
 
 
 async def set_join_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -812,6 +924,8 @@ def main() -> None:
     app.add_handler(CommandHandler("delete", delete_command))
     app.add_handler(CommandHandler("set_storage", set_storage_command))
     app.add_handler(CommandHandler("dbchannel", set_storage_command))
+    app.add_handler(CommandHandler("set_start", set_start_command))
+    app.add_handler(CommandHandler("set_movie_button", set_movie_button_command))
     app.add_handler(CommandHandler("set_join", set_join_command))
     app.add_handler(CommandHandler("forcejoin", forcejoin_command))
     app.add_handler(CommandHandler("status", status_command))
