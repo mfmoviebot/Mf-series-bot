@@ -1,4 +1,4 @@
-"""MF SERIES BOT — Firestore-backed searchable Telegram file catalogue."""
+"""MF SERIES BOT — Realtime-Database-backed searchable Telegram file catalogue."""
 from __future__ import annotations
 
 import asyncio
@@ -7,11 +7,11 @@ import json
 import logging
 import os
 import secrets
-from datetime import datetime, timedelta, timezone
-from pathlib import Path
+from datetime import datetime, timezone
+import time
 
 import firebase_admin
-from firebase_admin import credentials, firestore
+from firebase_admin import credentials, db as firebase_db
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.constants import ParseMode
 from telegram.error import TelegramError
@@ -24,32 +24,48 @@ LOG = logging.getLogger("mf-series-bot")
 DELETE_AFTER_SECONDS = 600
 
 
-def init_firestore():
-    """Initialize Firebase Admin from a service-account JSON secret in Render."""
+FIREBASE_APP = None
+
+
+def init_realtime_database():
+    """Initialize Firebase Admin using a service-account secret and RTDB URL."""
+    global FIREBASE_APP
     if firebase_admin._apps:
-        return firestore.client()
+        FIREBASE_APP = firebase_admin.get_app()
+        return FIREBASE_APP
     raw = os.getenv("FIREBASE_SERVICE_ACCOUNT_JSON", "").strip()
+    database_url = os.getenv("FIREBASE_DATABASE_URL", "").strip()
     if not raw:
         raise SystemExit("Set FIREBASE_SERVICE_ACCOUNT_JSON in Render environment variables.")
+    if not database_url:
+        raise SystemExit("Set FIREBASE_DATABASE_URL to your Firebase Realtime Database URL.")
     try:
         info = json.loads(raw)
     except json.JSONDecodeError as exc:
         raise SystemExit("FIREBASE_SERVICE_ACCOUNT_JSON must contain valid service-account JSON.") from exc
-    app = firebase_admin.initialize_app(credentials.Certificate(info))
-    return firestore.client(app=app)
+    FIREBASE_APP = firebase_admin.initialize_app(
+        credentials.Certificate(info), {"databaseURL": database_url}
+    )
+    return FIREBASE_APP
+
+
+def ref(db, path: str):
+    return firebase_db.reference(path.strip("/"), app=db)
 
 
 def cfg(db, key: str, default: str = "") -> str:
-    doc = db.collection("config").document(key).get()
-    return str(doc.to_dict().get("value", default)) if doc.exists else default
+    value = ref(db, f"config/{key}").get()
+    if isinstance(value, dict):
+        value = value.get("value", default)
+    return str(value) if value not in (None, "") else default
 
 
 def set_cfg(db, key: str, value: str) -> None:
-    db.collection("config").document(key).set({"value": value, "updated_at": firestore.SERVER_TIMESTAMP})
+    ref(db, f"config/{key}").set(value)
 
 
 def admin_exists(db, user_id: int) -> bool:
-    return db.collection("admins").document(str(user_id)).get().exists
+    return ref(db, f"admins/{user_id}").get() is not None
 
 
 def is_admin(db, user_id: int) -> bool:
@@ -57,80 +73,100 @@ def is_admin(db, user_id: int) -> bool:
 
 
 def query_catalog(db, query: str):
-    # Firestore does not provide substring matching; this bounded scan is suitable
-    # for a small/medium catalogue. Use a dedicated search service at larger scale.
-    docs = db.collection("files").where("active", "==", True).limit(3000).stream()
+    # Realtime Database has no substring search; scan a bounded catalogue.
+    data = ref(db, "files").get() or {}
     needle = query.casefold()
     found = []
-    for doc in docs:
-        item = doc.to_dict()
-        if needle in str(item.get("title", "")).casefold():
-            item["id"] = doc.id
-            found.append(item)
+    if isinstance(data, dict):
+        for item_id, item in list(data.items())[:3000]:
+            if isinstance(item, dict) and item.get("active", True) and needle in str(item.get("title", "")).casefold():
+                item = dict(item)
+                item["id"] = item_id
+                found.append(item)
     found.sort(key=lambda item: item.get("title", "").casefold())
     return found[:20]
 
 
 def get_file(db, item_id: str):
-    snap = db.collection("files").document(item_id).get()
-    if not snap.exists:
-        return None
-    item = snap.to_dict()
-    return item if item.get("active", True) else None
+    item = ref(db, f"files/{item_id}").get()
+    return item if isinstance(item, dict) and item.get("active", True) else None
 
 
 def save_file(db, title: str, media_type: str, file_id: str, added_by: int) -> str:
-    ref = db.collection("files").document()
-    ref.set({
+    item_ref = ref(db, "files").push()
+    item_ref.set({
         "title": title,
         "media_type": media_type,
         "file_id": file_id,
         "added_by": added_by,
-        "created_at": firestore.SERVER_TIMESTAMP,
+        "created_at": datetime.now(timezone.utc).isoformat(),
         "active": True,
     })
-    return ref.id
+    return item_ref.key
 
 
 def list_files(db, keyword: str = ""):
-    docs = db.collection("files").where("active", "==", True).limit(3000).stream()
+    data = ref(db, "files").get() or {}
     rows = []
-    for doc in docs:
-        item = doc.to_dict()
-        if not keyword or keyword.casefold() in str(item.get("title", "")).casefold():
-            rows.append((doc.id, item))
+    needle = keyword.casefold()
+    if isinstance(data, dict):
+        for item_id, item in list(data.items())[:3000]:
+            if isinstance(item, dict) and item.get("active", True) and (not needle or needle in str(item.get("title", "")).casefold()):
+                rows.append((item_id, item))
     rows.sort(key=lambda pair: pair[1].get("title", "").casefold())
     return rows[:50]
 
 
 def count_docs(db, collection: str) -> int:
-    return sum(1 for _ in db.collection(collection).limit(10000).stream())
+    data = ref(db, collection).get() or {}
+    return len(data) if isinstance(data, dict) else 0
+
+
+def set_admin(db, user_id: int, details: dict) -> None:
+    ref(db, f"admins/{user_id}").set(details)
+
+
+def remove_admin(db, user_id: int) -> None:
+    ref(db, f"admins/{user_id}").delete()
+
+
+def get_admin_ids(db):
+    data = ref(db, "admins").get() or {}
+    return list(data.keys()) if isinstance(data, dict) else []
+
+
+def deactivate_file(db, item_id: str) -> bool:
+    item_ref = ref(db, f"files/{item_id}")
+    if not item_ref.get():
+        return False
+    item_ref.update({"active": False})
+    return True
 
 
 def create_deletion(db, chat_id: int, message_id: int) -> None:
-    db.collection("deletions").add({
+    ref(db, "deletions").push().set({
         "chat_id": chat_id,
         "message_id": message_id,
-        "delete_at": datetime.now(timezone.utc) + timedelta(seconds=DELETE_AFTER_SECONDS),
+        "delete_at": time.time() + DELETE_AFTER_SECONDS,
         "done": False,
     })
 
 
 def due_deletions(db):
-    docs = db.collection("deletions").where("done", "==", False).limit(200).stream()
-    now = datetime.now(timezone.utc)
+    data = ref(db, "deletions").get() or {}
+    now = time.time()
     result = []
-    for doc in docs:
-        item = doc.to_dict()
-        at = item.get("delete_at")
-        if at and at <= now:
-            item["id"] = doc.id
-            result.append(item)
+    if isinstance(data, dict):
+        for doc_id, item in list(data.items())[:1000]:
+            if isinstance(item, dict) and not item.get("done") and float(item.get("delete_at", 0)) <= now:
+                item = dict(item)
+                item["id"] = doc_id
+                result.append(item)
     return result
 
 
 def finish_deletion(db, doc_id: str) -> None:
-    db.collection("deletions").document(doc_id).update({"done": True})
+    ref(db, f"deletions/{doc_id}").update({"done": True})
 
 
 async def require_admin(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool:
@@ -275,6 +311,9 @@ async def callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 
 async def claim_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not update.effective_chat or update.effective_chat.type != "private":
+        await update.message.reply_text("For security, send the claim command to me in a private chat.")
+        return
     code = " ".join(context.args).strip()
     app = context.application
     db = app.bot_data["db"]
@@ -289,8 +328,8 @@ async def claim_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
             return
         user = update.effective_user
         await asyncio.to_thread(
-            db.collection("admins").document(str(user.id)).set,
-            {"user_id": user.id, "added_at": firestore.SERVER_TIMESTAMP, "role": "owner"},
+            set_admin, db, user.id,
+            {"user_id": user.id, "added_at": datetime.now(timezone.utc).isoformat(), "role": "owner"},
         )
         app.bot_data["setup_code"] = ""
     await update.message.reply_text("You are now the owner admin. Use /admin for controls.")
@@ -369,12 +408,10 @@ async def delete_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     if not context.args:
         await update.message.reply_text("Usage: /delete <document ID>")
         return
-    ref = context.application.bot_data["db"].collection("files").document(context.args[0])
-    snap = await asyncio.to_thread(ref.get)
-    if not snap.exists:
+    removed = await asyncio.to_thread(deactivate_file, context.application.bot_data["db"], context.args[0])
+    if not removed:
         await update.message.reply_text("Catalogue item not found.")
         return
-    await asyncio.to_thread(ref.update, {"active": False})
     await update.message.reply_text("Item removed from search.")
 
 
@@ -437,8 +474,8 @@ async def admin_add_command(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         return
     uid = int(context.args[0])
     await asyncio.to_thread(
-        context.application.bot_data["db"].collection("admins").document(str(uid)).set,
-        {"user_id": uid, "added_by": update.effective_user.id, "added_at": firestore.SERVER_TIMESTAMP, "role": "admin"},
+        set_admin, context.application.bot_data["db"], uid,
+        {"user_id": uid, "added_by": update.effective_user.id, "added_at": datetime.now(timezone.utc).isoformat(), "role": "admin"},
     )
     await update.message.reply_text(f"Admin {uid} added.")
 
@@ -453,7 +490,7 @@ async def admin_remove_command(update: Update, context: ContextTypes.DEFAULT_TYP
     if uid == update.effective_user.id:
         await update.message.reply_text("You cannot remove your own admin access with this command.")
         return
-    await asyncio.to_thread(context.application.bot_data["db"].collection("admins").document(str(uid)).delete)
+    await asyncio.to_thread(remove_admin, context.application.bot_data["db"], uid)
     await update.message.reply_text(f"Admin {uid} removed if present.")
 
 
@@ -461,8 +498,8 @@ async def admins_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     if not await require_admin(update, context):
         return
     db = context.application.bot_data["db"]
-    docs = await asyncio.to_thread(lambda: list(db.collection("admins").stream()))
-    await update.message.reply_text("Admins: " + (", ".join(doc.id for doc in docs) or "none"))
+    ids = await asyncio.to_thread(get_admin_ids, db)
+    await update.message.reply_text("Admins: " + (", ".join(ids) or "none"))
 
 
 async def stats_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -470,7 +507,7 @@ async def stats_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         return
     db = context.application.bot_data["db"]
     total = await asyncio.to_thread(count_docs, db, "files")
-    await update.message.reply_text(f"Catalogue records: {total}\nDeletion queue is stored in Firestore.")
+    await update.message.reply_text(f"Catalogue records: {total}\nDeletion queue is stored in Realtime Database.")
 
 
 async def deletion_worker(app: Application) -> None:
@@ -497,14 +534,14 @@ async def post_init(app: Application) -> None:
         LOG.warning("FIRST ADMIN SETUP: DM the bot /claim %s (one-time code; do not share)", code)
     else:
         app.bot_data["setup_code"] = ""
-    app.create_task(deletion_worker(app), name="firestore-timed-message-deletion")
+    app.create_task(deletion_worker(app), name="realtime-database-timed-message-deletion")
 
 
 def main() -> None:
     token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
     if not token:
         raise SystemExit("Missing TELEGRAM_BOT_TOKEN environment variable.")
-    db = init_firestore()
+    db = init_realtime_database()
     app = Application.builder().token(token).post_init(post_init).build()
     app.bot_data["db"] = db
     app.bot_data["claim_lock"] = asyncio.Lock()
@@ -526,7 +563,7 @@ def main() -> None:
     app.add_handler(CallbackQueryHandler(callbacks, pattern=r"^(file|check):"))
     app.add_handler(MessageHandler(filters.Document.ALL | filters.VIDEO | filters.AUDIO | filters.ANIMATION, receive_file))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, search))
-    LOG.info("Starting MF SERIES BOT with Firestore catalogue")
+    LOG.info("Starting MF SERIES BOT with Firebase Realtime Database catalogue")
     app.run_polling(allowed_updates=Update.ALL_TYPES)
 
 

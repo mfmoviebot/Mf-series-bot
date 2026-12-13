@@ -9,5 +9,7 @@ services:
         sync: false
       - key: FIREBASE_SERVICE_ACCOUNT_JSON
         sync: false
+      - key: FIREBASE_DATABASE_URL
+        sync: false
       - key: LOG_LEVEL
         value: INFO
