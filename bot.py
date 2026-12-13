@@ -94,14 +94,19 @@ def is_admin(db, user_id: int) -> bool:
     return admin_exists(db, user_id)
 
 
+def normalize_search_text(value: str) -> str:
+    """Ignore separators so filename punctuation and query spacing both match."""
+    return "".join(character for character in str(value).casefold() if character.isalnum())
+
+
 def query_catalog(db, query: str):
     # Realtime Database has no substring search; scan a bounded catalogue.
     data = ref(db, "files").get() or {}
-    needle = query.casefold()
+    needle = normalize_search_text(query)
     found = []
     if isinstance(data, dict):
         for item_id, item in list(data.items())[:3000]:
-            if isinstance(item, dict) and item.get("active", True) and needle in str(item.get("title", "")).casefold():
+            if isinstance(item, dict) and item.get("active", True) and needle in normalize_search_text(item.get("title", "")):
                 item = dict(item)
                 item["id"] = item_id
                 found.append(item)
