@@ -337,6 +337,7 @@ async def search(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     keyboard = [[InlineKeyboardButton(
         f"{row.get('title', 'Series')} · {row.get('media_type', 'file')}",
         callback_data=f"file:{row['id']}",
+        style="primary",
     )] for row in rows]
     await update.message.reply_text(
         f"Found {len(rows)} result(s) for <b>{html.escape(query)}</b>. Choose a file:",
@@ -349,8 +350,9 @@ def join_keyboard(context: ContextTypes.DEFAULT_TYPE, item_id: str) -> InlineKey
     url = cfg(db, "force_join_url")
     buttons = []
     if url:
-        buttons.append([InlineKeyboardButton("Join main channel", url=url)])
-    buttons.append([InlineKeyboardButton("✅ I joined — verify", callback_data=f"check:{item_id}")])
+        buttons.append([InlineKeyboardButton("Join main channel", url=url, style="success")])
+    buttons.append([InlineKeyboardButton("✅ I joined — verify", callback_data=f"check:{item_id}", style="primary")])
+    buttons.append([InlineKeyboardButton("✖ Cancel", callback_data=f"cancel:{item_id}", style="danger")])
     return InlineKeyboardMarkup(buttons)
 
 
@@ -409,6 +411,9 @@ async def callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     try:
         action, item_id = query.data.split(":", 1)
     except (AttributeError, ValueError):
+        return
+    if action == "cancel":
+        await query.message.reply_text("File request cancelled.")
         return
     if action not in {"file", "check"}:
         return
@@ -817,7 +822,7 @@ def main() -> None:
     app.add_handler(CommandHandler("admin_remove", admin_remove_command))
     app.add_handler(CommandHandler("admins", admins_command))
     app.add_handler(CommandHandler("stats", stats_command))
-    app.add_handler(CallbackQueryHandler(callbacks, pattern=r"^(file|check):"))
+    app.add_handler(CallbackQueryHandler(callbacks, pattern=r"^(file|check|cancel):"))
     app.add_handler(MessageHandler(filters.Document.ALL | filters.VIDEO | filters.AUDIO | filters.ANIMATION, receive_file))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, search))
     LOG.info("Starting MF SERIES BOT with Firebase Realtime Database catalogue")

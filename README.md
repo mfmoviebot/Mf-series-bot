@@ -36,3 +36,5 @@ Private users are recorded under `/users`; catalogue entries, config, admins, an
 Additional admin controls: `/status` checks process/RTDB and reports channel state; `/forcejoin on` enables the saved gate, `/forcejoin off` disables it without erasing the channel, and `/forcejoin set <channel ID> [join URL]` updates and enables it. `/set_join off` also disables the gate while preserving the saved channel. Render `ADMIN_IDS` values are automatically synchronized into RTDB admins at startup.
 
 `/status` also reports unique private users, total and active files, total searches, files received, files delivered, `/start` uses, force-join/storage settings, and the five most searched normalized terms. Counters/rankings are kept under `/stats` in RTDB.
+
+Inline controls use Telegram Bot API 9.4 styles: result choices and membership verification are blue (`primary`), channel join is green (`success`), and cancel is red (`danger`). The `style` field was added in the official Bot API 9.4 changelog.
