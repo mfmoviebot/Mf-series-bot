@@ -1,0 +1,21 @@
+services:
+  - type: worker
+    name: mf-series-bot
+    runtime: python
+    buildCommand: pip install -r requirements.txt
+    startCommand: python bot.py
+    envVars:
+      - key: TELEGRAM_BOT_TOKEN
+        sync: false
+      - key: ADMIN_IDS
+        sync: false
+      - key: FORCE_JOIN_CHANNEL
+        sync: false
+      - key: FORCE_JOIN_URL
+        sync: false
+      - key: DATABASE_PATH
+        value: /var/data/catalog.sqlite3
+    disk:
+      name: mf-series-bot-data
+      mountPath: /var/data
+      sizeGB: 1
