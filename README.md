@@ -34,3 +34,5 @@ The worker listens on Render's `PORT` with `/health`. Search shows a typing indi
 Private users are recorded under `/users`; catalogue entries, config, admins, and deletion jobs are stored under `/files`, `/config`, `/admins`, and `/deletions`. RTDB title search scans up to 3,000 records. Broadcast users can opt out with `/stop`.
 
 Additional admin controls: `/status` checks process/RTDB and reports channel state; `/forcejoin on` enables the saved gate, `/forcejoin off` disables it without erasing the channel, and `/forcejoin set <channel ID> [join URL]` updates and enables it. `/set_join off` also disables the gate while preserving the saved channel. Render `ADMIN_IDS` values are automatically synchronized into RTDB admins at startup.
+
+`/status` also reports unique private users, total and active files, total searches, files received, files delivered, `/start` uses, force-join/storage settings, and the five most searched normalized terms. Counters/rankings are kept under `/stats` in RTDB.

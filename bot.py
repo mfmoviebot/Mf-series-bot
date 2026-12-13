@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import html
+import hashlib
 import json
 import logging
 import os
@@ -110,6 +111,7 @@ def save_file(db, title: str, media_type: str, file_id: str, added_by: int) -> s
         "created_at": datetime.now(timezone.utc).isoformat(),
         "active": True,
     })
+    increment_counter(db, "total_file_receives")
     return item_ref.key
 
 
@@ -170,6 +172,54 @@ def user_chat_ids(db):
 
 def remove_user(db, user_id: int) -> None:
     ref(db, f"users/{user_id}").delete()
+
+
+def increment_counter(db, name: str) -> None:
+    ref(db, f"stats/{name}").transaction(lambda current: int(current or 0) + 1)
+
+
+def record_start(db) -> None:
+    increment_counter(db, "total_starts")
+
+
+def record_search(db, query: str) -> None:
+    cleaned = " ".join(query.split())
+    if not cleaned:
+        return
+    increment_counter(db, "total_searches")
+    key = hashlib.sha256(cleaned.casefold().encode("utf-8")).hexdigest()[:24]
+    def update_top(current):
+        current = current if isinstance(current, dict) else {}
+        return {"query": cleaned, "count": int(current.get("count", 0)) + 1}
+    ref(db, f"stats/top_searches/{key}").transaction(update_top)
+
+
+def record_delivery(db) -> None:
+    increment_counter(db, "total_deliveries")
+
+
+def get_status_metrics(db):
+    files = ref(db, "files").get() or {}
+    users = ref(db, "users").get() or {}
+    stats = ref(db, "stats").get() or {}
+    if not isinstance(files, dict): files = {}
+    if not isinstance(users, dict): users = {}
+    if not isinstance(stats, dict): stats = {}
+    active_files = sum(1 for item in files.values() if isinstance(item, dict) and item.get("active", True))
+    tops = stats.get("top_searches", {})
+    top_rows = list(tops.values()) if isinstance(tops, dict) else []
+    top_rows = [row for row in top_rows if isinstance(row, dict)]
+    top_rows.sort(key=lambda row: int(row.get("count", 0)), reverse=True)
+    return {
+        "users": len(users),
+        "files": len(files),
+        "active_files": active_files,
+        "searches": int(stats.get("total_searches", 0)),
+        "receives": int(stats.get("total_file_receives", 0)),
+        "deliveries": int(stats.get("total_deliveries", 0)),
+        "starts": int(stats.get("total_starts", 0)),
+        "top_searches": top_rows[:5],
+    }
 
 
 def set_admin(db, user_id: int, details: dict) -> None:
@@ -248,7 +298,9 @@ def admin_help() -> str:
 
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    await asyncio.to_thread(register_user, context.application.bot_data["db"], update.effective_user, update.effective_chat)
+    db = context.application.bot_data["db"]
+    await asyncio.to_thread(register_user, db, update.effective_user, update.effective_chat)
+    await asyncio.to_thread(record_start, db)
     await update.message.reply_text(
         "<b>Welcome to MF SERIES BOT</b>\n\nSend a series title to search the catalogue. "
         "Choose an inline button to request a file. If required, join the main channel first. "
@@ -276,7 +328,9 @@ async def search(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     query = (update.message.text or "").strip()
     if not query or query.startswith("/"):
         return
-    rows = await asyncio.to_thread(query_catalog, context.application.bot_data["db"], query)
+    db = context.application.bot_data["db"]
+    await asyncio.to_thread(record_search, db, query)
+    rows = await asyncio.to_thread(query_catalog, db, query)
     if not rows:
         await update.message.reply_text(f"No files found for <b>{html.escape(query)}</b>.", parse_mode=ParseMode.HTML)
         return
@@ -341,6 +395,7 @@ async def send_catalog_file(query, context: ContextTypes.DEFAULT_TYPE, item_id: 
         else:
             await query.message.reply_text("Unsupported file type; contact an admin.")
             return
+        await asyncio.to_thread(record_delivery, db)
         await asyncio.to_thread(create_deletion, db, chat_id, sent.message_id)
     except TelegramError:
         LOG.exception("Failed sending catalogue document %s", item_id)
@@ -560,14 +615,24 @@ async def status_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         force_enabled = await asyncio.to_thread(force_join_required, db)
         channel = await asyncio.to_thread(cfg, db, "force_join_channel_id", "not set")
         storage = await asyncio.to_thread(cfg, db, "storage_channel_id", "not set")
-        files = await asyncio.to_thread(count_docs, db, "files")
-        users = await asyncio.to_thread(count_docs, db, "users")
+        metrics = await asyncio.to_thread(get_status_metrics, db)
+        top = metrics["top_searches"]
+        top_text = "\n".join(
+            f"{index}. {html.escape(str(row.get('query', '')))} — {int(row.get('count', 0))}"
+            for index, row in enumerate(top, 1)
+        ) or "No searches recorded yet"
         text = (
             "<b>MF SERIES BOT status</b>\n"
             "Bot process: online\nRealtime Database: connected\n"
-            f"Catalogue records: {files}\nRegistered private users: {users}\n"
+            f"Total users: {metrics['users']}\n"
+            f"Total files: {metrics['files']} ({metrics['active_files']} active)\n"
+            f"Total searches: {metrics['searches']}\n"
+            f"Files received: {metrics['receives']}\n"
+            f"Files delivered: {metrics['deliveries']}\n"
+            f"/start commands: {metrics['starts']}\n"
             f"Force join: {'ON' if force_enabled else 'OFF'} ({html.escape(channel or 'not set')})\n"
-            f"Database/archive channel: {html.escape(storage or 'not set')}"
+            f"Database/archive channel: {html.escape(storage or 'not set')}\n"
+            f"<b>Top 5 searches</b>\n{top_text}"
         )
     except Exception:
         LOG.exception("Status check failed")
