@@ -66,6 +66,11 @@ def init_db() -> None:
             );
             """
         )
+        # Bootstrap environment-provided Render settings without overwriting admin updates.
+        for key, value in (("join_channel", os.getenv("FORCE_JOIN_CHANNEL", "")),
+                           ("join_url", os.getenv("FORCE_JOIN_URL", ""))):
+            if value:
+                db.execute("INSERT OR IGNORE INTO settings(key,value) VALUES(?,?)", (key, value))
 
 
 def get_setting(key: str, default: str = "") -> str:
