@@ -32,12 +32,12 @@ SEARCH_SESSION_LIMIT = 50
 FREE_DAILY_FILE_LIMIT = 10
 FREE_QUOTA_TIMEZONE = timezone(timedelta(hours=5, minutes=30))
 DEFAULT_START_MESSAGE = (
-    "✨ <b>Welcome to MF SERIES BOT</b> ✨\n\n"
-    "Your premium series-file finder. Search by series name and choose the file you need.\n\n"
-    "📌 <b>How it works</b>\n"
-    "Send a series title to search the catalogue. Tap a result to receive the file. "
-    "If membership is required, join the main channel and verify. Bot messages and delivered files are automatically deleted after 15 minutes.\n\n"
-    "Enjoy your search!"
+    "✨ <b>Welcome to MF Series</b> ✨\n\n"
+    "Your series-file concierge is ready. Send a series title and I’ll find matching files for you.\n\n"
+    "📌 <b>Your plan</b>\n"
+    "Free access includes 10 file deliveries per day. Premium removes the daily limit and unlocks <b>Send All</b> for the current results page.\n\n"
+    "Choose any result to receive it. If channel membership is required, join the channel and verify your access. Delivered files are automatically removed after 15 minutes.\n\n"
+    "Whenever you’re ready, send a series title."
 )
 DEFAULT_MOVIE_BOT_URL = "https://t.me/mf_movie_bor"
 
@@ -114,6 +114,57 @@ def grant_premium(db, user_id: int, days: int, granted_by: int) -> float:
         "granted_at": time.time(),
     })
     return expires_at
+
+
+def active_premium_users(db) -> list[dict]:
+    premiums = ref(db, "premium").get() or {}
+    users = ref(db, "users").get() or {}
+    if not isinstance(premiums, dict):
+        return []
+    if not isinstance(users, dict):
+        users = {}
+    now = time.time()
+    active = []
+    for raw_id, record in premiums.items():
+        if not isinstance(record, dict):
+            continue
+        try:
+            expires_at = float(record.get("expires_at", 0))
+        except (TypeError, ValueError):
+            continue
+        if expires_at <= now:
+            continue
+        user_id = str(record.get("user_id", raw_id))
+        profile = users.get(user_id, {})
+        profile = profile if isinstance(profile, dict) else {}
+        active.append({
+            "user_id": user_id,
+            "username": str(profile.get("username", "")),
+            "first_name": str(profile.get("first_name", "")),
+            "expires_at": expires_at,
+        })
+    return sorted(active, key=lambda row: row["expires_at"])
+
+
+def set_premium_expiration(db, user_id: int, expires_at: float, edited_by: int) -> bool:
+    premium_ref = ref(db, f"premium/{user_id}")
+    record = premium_ref.get()
+    if not isinstance(record, dict):
+        return False
+    premium_ref.update({
+        "expires_at": float(expires_at),
+        "edited_by": edited_by,
+        "edited_at": datetime.now(timezone.utc).isoformat(),
+    })
+    return True
+
+
+def remove_premium(db, user_id: int) -> bool:
+    premium_ref = ref(db, f"premium/{user_id}")
+    if premium_ref.get() is None:
+        return False
+    premium_ref.delete()
+    return True
 
 
 def reserve_daily_file(db, user_id: int) -> bool:
@@ -434,9 +485,9 @@ async def maintenance_gate(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     if not await asyncio.to_thread(maintenance_enabled, db):
         return
     if update.callback_query:
-        await update.callback_query.answer("Maintenance is in progress. Please wait.", show_alert=True)
+        await update.callback_query.answer("We’re carrying out a quick update. Please try again shortly.", show_alert=True)
     elif update.effective_message:
-        await reply_with_cleanup(update.effective_message, context, "Maintenance is in progress. Please wait.")
+        await reply_with_cleanup(update.effective_message, context, "We’re carrying out a quick update. Please try again shortly.")
     raise ApplicationHandlerStop
 
 
@@ -464,6 +515,9 @@ def admin_help() -> str:
         "/set_start &lt;welcome text|default&gt; — edit the /start welcome message\n"
         "/set_movie_button &lt;@username or Telegram link or off&gt; — edit the green Movie Bot button\n"
         "/broadcast &lt;message&gt; — send to users who started the bot\n"
+        "/premium_users — count and list active Premium accounts\n"
+        "/edit_premium — change an account's Premium expiry date\n"
+        "/remove_premium &lt;Telegram user ID&gt; — remove Premium access\n"
         "/config /status — inspect settings and bot/database health\n"
         "/admin_add &lt;Telegram user ID&gt; /admin_remove &lt;ID&gt;\n"
         "/admins /stats; users can /stop to opt out"
@@ -492,7 +546,7 @@ async def ping_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
 
 
 async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    text = "Send a series title to search. Use /start to begin.\nUse /my_plan to check your plan.\nUse /buy_premium to view Premium purchase details."
+    text = "Send me a series title and I’ll search the catalogue. Use /my_plan to review your plan, or /buy_premium to see Premium details."
     if update.effective_user and await asyncio.to_thread(
         is_admin, context.application.bot_data["db"], update.effective_user.id
     ):
@@ -504,22 +558,56 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
 
 
 async def handle_premium_input(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool:
-    pending = context.user_data.get("premium_grant_flow")
-    if not pending:
+    flow_key = next((key for key in ("premium_grant_flow", "premium_edit_flow") if context.user_data.get(key)), None)
+    if not flow_key:
         return False
+    pending = context.user_data[flow_key]
     user = update.effective_user
     message = update.effective_message
     if not user or not await asyncio.to_thread(is_admin, context.application.bot_data["db"], user.id):
-        context.user_data.pop("premium_grant_flow", None)
+        context.user_data.pop(flow_key, None)
         return False
     value = (message.text or "").strip() if message else ""
     if pending.get("state") == "user_id":
         if not value.isdigit() or int(value) <= 0:
             await reply_with_cleanup(message, context, "Enter a valid numeric Telegram user ID, or use /cancel.")
             return True
+        if flow_key == "premium_edit_flow":
+            record = await asyncio.to_thread(lambda: ref(context.application.bot_data["db"], f"premium/{int(value)}").get())
+            if not isinstance(record, dict):
+                await reply_with_cleanup(message, context, "No Premium record exists for that user ID. Try another ID or use /cancel.")
+                return True
         pending["user_id"] = int(value)
-        pending["state"] = "days"
-        await reply_with_cleanup(message, context, "How many days should Premium last? Enter a whole number of days.")
+        if flow_key == "premium_edit_flow":
+            pending["state"] = "expiry_date"
+            await reply_with_cleanup(message, context, "Enter the new expiry date as YYYY-MM-DD. It will remain active through that date in India time.")
+        else:
+            pending["state"] = "days"
+            await reply_with_cleanup(message, context, "How many days should Premium access last? Enter a whole number of days.")
+        return True
+    if flow_key == "premium_edit_flow" and pending.get("state") == "expiry_date":
+        try:
+            date_value = datetime.strptime(value, "%Y-%m-%d").date()
+            if date_value.isoformat() != value:
+                raise ValueError("Use the YYYY-MM-DD format")
+            expires_at = datetime.combine(date_value, datetime.max.time(), FREE_QUOTA_TIMEZONE).timestamp()
+        except ValueError:
+            await reply_with_cleanup(message, context, "Use the date format YYYY-MM-DD, for example 2027-01-31.")
+            return True
+        if expires_at <= time.time():
+            await reply_with_cleanup(message, context, "Choose a future date so the Premium plan remains active.")
+            return True
+        pending["expires_at"] = expires_at
+        pending["state"] = "confirm"
+        keyboard = InlineKeyboardMarkup([[
+            InlineKeyboardButton("OK", callback_data="peditconfirm", style="success"),
+            InlineKeyboardButton("Cancel", callback_data="peditcancel", style="danger"),
+        ]])
+        await reply_with_cleanup(
+            message, context,
+            f"Set user <code>{pending['user_id']}</code>'s Premium expiry to <b>{date_value.isoformat()}</b> (India time)?",
+            parse_mode=ParseMode.HTML, reply_markup=keyboard,
+        )
         return True
     if pending.get("state") == "days":
         if not value.isdigit() or not 1 <= int(value) <= 36500:
@@ -552,7 +640,7 @@ async def search(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await asyncio.to_thread(record_search, db, query)
     rows = await asyncio.to_thread(query_catalog, db, query)
     if not rows:
-        await reply_with_cleanup(update.message, context, f"No files found for <b>{html.escape(query)}</b>.", parse_mode=ParseMode.HTML)
+        await reply_with_cleanup(update.message, context, f"I couldn’t find a matching file for <b>{html.escape(query)}</b>. Try another title or spelling.", parse_mode=ParseMode.HTML)
         return
     token = create_search_session(context, update.effective_user.id, query, rows)
     text, keyboard = await make_search_page(context, db, query, rows, token, 0, update.effective_user.id)
@@ -601,8 +689,9 @@ async def make_search_page(context: ContextTypes.DEFAULT_TYPE, db, query: str, r
     page_number = offset // SEARCH_PAGE_SIZE + 1
     page_count = (len(rows) + SEARCH_PAGE_SIZE - 1) // SEARCH_PAGE_SIZE
     text = (
-        f"Found {len(rows)} result(s) for <b>{html.escape(query)}</b> "
-        f"(page {page_number}/{page_count}). Choose a file:"
+        f"I found {len(rows)} {'result' if len(rows) == 1 else 'results'} for <b>{html.escape(query)}</b> "
+        f"(page {page_number}/{page_count}). Choose a file below, or tap <b>Send All</b>. "
+        "Premium is required for Send All."
     )
     return text, InlineKeyboardMarkup(keyboard)
 
@@ -637,11 +726,11 @@ async def send_catalog_file(query, context: ContextTypes.DEFAULT_TYPE, item_id: 
     db = context.application.bot_data["db"]
     item = await asyncio.to_thread(get_file, db, item_id)
     if not item:
-        await reply_with_cleanup(query.message, context, "That catalogue file is no longer available.")
+        await reply_with_cleanup(query.message, context, "That file is no longer available. Choose another result and I’ll help you find it.")
         return False
     kind = item.get("media_type")
     if kind not in {"document", "video", "audio", "animation"}:
-        await reply_with_cleanup(query.message, context, "Unsupported file type; contact an admin.")
+        await reply_with_cleanup(query.message, context, "I can’t deliver this file type yet. Please contact an admin for help.")
         return False
     user_id = query.from_user.id
     premium = await asyncio.to_thread(is_premium, db, user_id)
@@ -651,13 +740,13 @@ async def send_catalog_file(query, context: ContextTypes.DEFAULT_TYPE, item_id: 
         if not reserved_quota:
             await reply_with_cleanup(
                 query.message, context,
-                f"Your free limit of {FREE_DAILY_FILE_LIMIT} files per day has been reached. Use /buy_premium for unlimited downloads.",
+                f"You’ve reached today’s free limit of {FREE_DAILY_FILE_LIMIT} files. Premium removes the daily download limit; use /buy_premium to view the details.",
             )
             return False
     chat_id = query.message.chat_id
     args = {
         "chat_id": chat_id,
-        "caption": f"{item.get('title', 'Series')}\n\nThis file message will be deleted in 15 minutes.",
+        "caption": f"{item.get('title', 'Series')}\n\nEnjoy your file. This delivery will be removed automatically after 15 minutes.",
     }
     try:
         action = ChatAction.UPLOAD_VIDEO if kind in {"video", "animation"} else ChatAction.UPLOAD_DOCUMENT
@@ -767,12 +856,73 @@ async def callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         expires_at = await asyncio.to_thread(grant_premium, db, user_id, days, query.from_user.id)
         context.user_data.pop("premium_grant_flow", None)
         try:
-            await context.bot.send_message(chat_id=user_id, text="Your account is now Premium active.")
-            notice = f"Premium activated for <code>{user_id}</code> for {days} days."
+            await context.bot.send_message(chat_id=user_id, text="Your Premium access is now active. Enjoy unlimited downloads and Send All.")
+            notice = f"Premium is active for <code>{user_id}</code> for {days} days."
         except TelegramError:
             LOG.info("Could not DM Premium activation to user %s", user_id)
-            notice = f"Premium activated for <code>{user_id}</code> for {days} days, but the bot could not DM them. They must start the bot first."
-        notice += f"\nExpires: {datetime.fromtimestamp(expires_at, timezone.utc).strftime('%Y-%m-%d %H:%M UTC')}"
+            notice = f"Premium is active for <code>{user_id}</code> for {days} days, but the user could not be notified. They may need to start the bot first."
+        notice += f"\nExpires: {datetime.fromtimestamp(expires_at, FREE_QUOTA_TIMEZONE).strftime('%Y-%m-%d %H:%M IST')}"
+        await query.edit_message_text(notice, parse_mode=ParseMode.HTML)
+        return
+
+    if action in {"peditconfirm", "peditcancel"}:
+        await query.answer()
+        if not await asyncio.to_thread(is_admin, context.application.bot_data["db"], query.from_user.id):
+            await query.edit_message_text("This control is available to bot admins only.")
+            return
+        pending = context.user_data.get("premium_edit_flow", {})
+        if action == "peditcancel":
+            context.user_data.pop("premium_edit_flow", None)
+            await query.edit_message_text("Premium expiry update cancelled. No account changes were made.")
+            return
+        if pending.get("state") != "confirm":
+            await query.edit_message_text("This expiry confirmation has expired. Start again with /edit_premium.")
+            return
+        db = context.application.bot_data["db"]
+        user_id = int(pending["user_id"])
+        expires_at = float(pending["expires_at"])
+        updated = await asyncio.to_thread(set_premium_expiration, db, user_id, expires_at, query.from_user.id)
+        context.user_data.pop("premium_edit_flow", None)
+        if not updated:
+            await query.edit_message_text("That Premium record no longer exists; no change was made.")
+            return
+        expiry_text = datetime.fromtimestamp(expires_at, FREE_QUOTA_TIMEZONE).strftime("%Y-%m-%d %H:%M IST")
+        try:
+            await context.bot.send_message(chat_id=user_id, text=f"Your Premium plan expiry has been updated to {expiry_text}.")
+            notice = f"Premium expiry for <code>{user_id}</code> updated to <b>{expiry_text}</b>. The user was notified."
+        except TelegramError:
+            LOG.info("Could not DM updated Premium expiry to user %s", user_id)
+            notice = f"Premium expiry for <code>{user_id}</code> updated to <b>{expiry_text}</b>. The user could not be notified; they may need to start the bot first."
+        await query.edit_message_text(notice, parse_mode=ParseMode.HTML)
+        return
+
+    if action == "premcancel":
+        await query.answer()
+        if not await asyncio.to_thread(is_admin, context.application.bot_data["db"], query.from_user.id):
+            await query.edit_message_text("This control is available to bot admins only.")
+            return
+        await query.edit_message_text("Premium removal cancelled. The account is unchanged.")
+        return
+
+    if action == "premremove":
+        await query.answer()
+        if not await asyncio.to_thread(is_admin, context.application.bot_data["db"], query.from_user.id):
+            await query.edit_message_text("This control is available to bot admins only.")
+            return
+        if not payload.isdigit():
+            await query.edit_message_text("Invalid Premium account ID.")
+            return
+        user_id = int(payload)
+        removed = await asyncio.to_thread(remove_premium, context.application.bot_data["db"], user_id)
+        if not removed:
+            await query.edit_message_text("No Premium record was found; nothing was removed.")
+            return
+        try:
+            await context.bot.send_message(chat_id=user_id, text="Your Premium access has ended.")
+            notice = f"Premium access removed for user <code>{user_id}</code>. The user was notified."
+        except TelegramError:
+            LOG.info("Could not DM Premium removal to user %s", user_id)
+            notice = f"Premium access removed for user <code>{user_id}</code>. The user could not be notified."
         await query.edit_message_text(notice, parse_mode=ParseMode.HTML)
         return
 
@@ -786,13 +936,13 @@ async def callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     db = context.application.bot_data["db"]
     item = await asyncio.to_thread(get_file, db, item_id)
     if not item:
-        await reply_with_cleanup(query.message, context, "That catalogue file is no longer available.")
+        await reply_with_cleanup(query.message, context, "That file is no longer available. Choose another result and I’ll help you find it.")
         return
     channel_required = await asyncio.to_thread(force_join_required, db)
     if channel_required and not await user_joined(context, query.from_user.id):
         await reply_with_cleanup(
             query.message, context,
-            "Please join the required main channel and then verify your membership.",
+            "Join the main channel, then verify your membership here to continue.",
             reply_markup=join_keyboard(context, item_id),
         )
         return
@@ -842,8 +992,12 @@ async def cancel_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     if not await require_admin(update, context):
         return
     context.user_data.pop("pending_add_title", None)
-    if context.user_data.pop("premium_grant_flow", None) is not None:
-        await reply_with_cleanup(update.message, context, "Premium activation cancelled.")
+    cancelled_premium_flow = False
+    for key in ("premium_grant_flow", "premium_edit_flow"):
+        if context.user_data.pop(key, None) is not None:
+            cancelled_premium_flow = True
+    if cancelled_premium_flow:
+        await reply_with_cleanup(update.message, context, "Premium update cancelled. No account changes were made.")
         return
     await reply_with_cleanup(update.message, context, "Add cancelled.")
 
@@ -854,8 +1008,78 @@ async def get_premium_command(update: Update, context: ContextTypes.DEFAULT_TYPE
     if not update.effective_chat or update.effective_chat.type != "private":
         await reply_with_cleanup(update.message, context, "For security, use /get_premium in a private chat with the bot.")
         return
+    context.user_data.pop("premium_edit_flow", None)
     context.user_data["premium_grant_flow"] = {"state": "user_id"}
     await reply_with_cleanup(update.message, context, "Enter the numeric Telegram user ID to receive Premium, or use /cancel.")
+
+
+async def premium_users_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not await require_admin(update, context):
+        return
+    if not update.effective_chat or update.effective_chat.type != "private":
+        await reply_with_cleanup(update.message, context, "For privacy, use /premium_users in a private chat with the bot.")
+        return
+    rows = await asyncio.to_thread(active_premium_users, context.application.bot_data["db"])
+    await reply_with_cleanup(update.message, context, f"Active Premium members: {len(rows)}")
+    if not rows:
+        await reply_with_cleanup(update.message, context, "There are no active Premium accounts right now.")
+        return
+    page_lines = []
+    page_length = 0
+    index = 0
+    for row in rows:
+        username = row["username"].strip().replace("\n", " ")
+        first_name = row["first_name"].strip().replace("\n", " ")
+        identity = f"@{username}" if username else (first_name or "Telegram user")
+        expires = datetime.fromtimestamp(row["expires_at"], FREE_QUOTA_TIMEZONE).strftime("%Y-%m-%d %H:%M IST")
+        line = f"{index + 1}. {identity} · ID {row['user_id']} · expires {expires}"
+        if page_lines and page_length + len(line) + 1 > 3500:
+            await reply_with_cleanup(update.message, context, "\n".join(page_lines))
+            page_lines = []
+            page_length = 0
+        page_lines.append(line)
+        page_length += len(line) + 1
+        index += 1
+    if page_lines:
+        await reply_with_cleanup(update.message, context, "\n".join(page_lines))
+
+
+async def edit_premium_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not await require_admin(update, context):
+        return
+    if not update.effective_chat or update.effective_chat.type != "private":
+        await reply_with_cleanup(update.message, context, "For privacy, use /edit_premium in a private chat with the bot.")
+        return
+    context.user_data.pop("premium_grant_flow", None)
+    context.user_data["premium_edit_flow"] = {"state": "user_id"}
+    await reply_with_cleanup(update.message, context, "Enter the Telegram user ID whose Premium expiry date you want to change, or use /cancel.")
+
+
+async def remove_premium_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not await require_admin(update, context):
+        return
+    if not update.effective_chat or update.effective_chat.type != "private":
+        await reply_with_cleanup(update.message, context, "For privacy, use /remove_premium in a private chat with the bot.")
+        return
+    if len(context.args) != 1 or not context.args[0].isdigit() or int(context.args[0]) <= 0:
+        await reply_with_cleanup(update.message, context, "Usage: /remove_premium <Telegram user ID>")
+        return
+    user_id = int(context.args[0])
+    record = await asyncio.to_thread(lambda: ref(context.application.bot_data["db"], f"premium/{user_id}").get())
+    if not isinstance(record, dict):
+        await reply_with_cleanup(update.message, context, f"No Premium record was found for user {user_id}.")
+        return
+    expires_at = float(record.get("expires_at", 0) or 0)
+    expiry_text = datetime.fromtimestamp(expires_at, FREE_QUOTA_TIMEZONE).strftime("%Y-%m-%d %H:%M IST") if expires_at else "unknown"
+    keyboard = InlineKeyboardMarkup([[
+        InlineKeyboardButton("Remove Premium", callback_data=f"premremove:{user_id}", style="danger"),
+        InlineKeyboardButton("Cancel", callback_data="premcancel", style="primary"),
+    ]])
+    await reply_with_cleanup(
+        update.message, context,
+        f"Remove Premium access for user <code>{user_id}</code>? Current expiry: <b>{expiry_text}</b>.",
+        parse_mode=ParseMode.HTML, reply_markup=keyboard,
+    )
 
 
 async def buy_premium_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -868,13 +1092,14 @@ async def buy_premium_command(update: Update, context: ContextTypes.DEFAULT_TYPE
             missing.append("price")
         if not username:
             missing.append("admin username")
-        text = "Premium purchase details are not configured yet (missing " + " and ".join(missing) + ")."
+        text = "Premium details are being prepared. Please check back soon."
     else:
         clean_username = username.lstrip("@")
         text = (
-            f"Premium price: <b>{html.escape(price)}</b>\n"
-            f"Contact admin: <a href=\"https://t.me/{html.escape(clean_username)}\">@{html.escape(clean_username)}</a>\n"
-            "Payment is arranged manually. The admin activates Premium after confirming payment."
+            f"✨ <b>Premium access</b>\n"
+            f"Price: <b>{html.escape(price)}</b>\n"
+            f"To get started, contact <a href=\"https://t.me/{html.escape(clean_username)}\">@{html.escape(clean_username)}</a>.\n"
+            "Payment is arranged directly with the admin, who activates your plan after confirming it."
         )
     await reply_with_cleanup(update.effective_message, context, text, parse_mode=ParseMode.HTML)
 
@@ -888,16 +1113,16 @@ async def my_plan_command(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         record = await asyncio.to_thread(lambda: ref(db, f"premium/{user.id}").get())
         expires_at = float(record.get("expires_at", 0)) if isinstance(record, dict) else 0
         days_left = max(1, int((expires_at - time.time() + 86399) // 86400))
-        expires_text = datetime.fromtimestamp(expires_at, timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
-        text = f"<b>Current plan:</b> Premium\nExpires: {expires_text}\nDays remaining: {days_left}\nDownloads: Unlimited"
+        expires_text = datetime.fromtimestamp(expires_at, FREE_QUOTA_TIMEZONE).strftime("%Y-%m-%d %H:%M IST")
+        text = f"✨ <b>Your plan: Premium</b>\nValid until: {expires_text}\nDays remaining: {days_left}\nDaily downloads: Unlimited\nSend All: Available"
     else:
         used = await asyncio.to_thread(daily_file_count, db, user.id)
         remaining = max(0, FREE_DAILY_FILE_LIMIT - used)
         text = (
-            "<b>Current plan:</b> Free\n"
+            "<b>Your plan: Free</b>\n"
             f"Today's downloads: {used}/{FREE_DAILY_FILE_LIMIT}\n"
             f"Remaining today: {remaining}\n"
-            "Resets at midnight India time. Use /buy_premium for unlimited downloads."
+            "Your allowance resets at midnight India time. Premium adds unlimited downloads and Send All; use /buy_premium to see the details."
         )
     await reply_with_cleanup(update.effective_message, context, text, parse_mode=ParseMode.HTML)
 
@@ -1316,6 +1541,9 @@ async def post_init(app: Application) -> None:
             BotCommand("get_premium", "Grant Premium to a user (admin)"),
             BotCommand("set_premium_price", "Set Premium price (admin)"),
             BotCommand("set_premium_contact", "Set Premium contact username (admin)"),
+            BotCommand("premium_users", "List active Premium accounts (admin)"),
+            BotCommand("edit_premium", "Change a Premium expiry date (admin)"),
+            BotCommand("remove_premium", "Remove Premium access (admin)"),
             BotCommand("bot_off", "Enable maintenance mode (admin)"),
             BotCommand("bot_on", "Disable maintenance mode (admin)"),
             BotCommand("admin_add", "Add an admin"),
@@ -1378,6 +1606,9 @@ def main() -> None:
     app.add_handler(CommandHandler("get_premium", get_premium_command))
     app.add_handler(CommandHandler("set_premium_price", set_premium_price_command))
     app.add_handler(CommandHandler("set_premium_contact", set_premium_contact_command))
+    app.add_handler(CommandHandler("premium_users", premium_users_command))
+    app.add_handler(CommandHandler("edit_premium", edit_premium_command))
+    app.add_handler(CommandHandler("remove_premium", remove_premium_command))
     app.add_handler(CommandHandler("bot_off", bot_off_command))
     app.add_handler(CommandHandler("bot_on", bot_on_command))
     app.add_handler(CommandHandler("list", list_command))
@@ -1396,7 +1627,7 @@ def main() -> None:
     app.add_handler(CommandHandler("admin_remove", admin_remove_command))
     app.add_handler(CommandHandler("admins", admins_command))
     app.add_handler(CommandHandler("stats", stats_command))
-    app.add_handler(CallbackQueryHandler(callbacks, pattern=r"^(?:(file|check|cancel|page|all):|(pconfirm|pcancel)$)"))
+    app.add_handler(CallbackQueryHandler(callbacks, pattern=r"^(?:(file|check|cancel|page|all|premremove):|(pconfirm|pcancel|peditconfirm|peditcancel|premcancel)$)"))
     app.add_handler(MessageHandler(filters.Document.ALL | filters.VIDEO | filters.AUDIO | filters.ANIMATION, receive_file))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, search))
     LOG.info("Starting MF SERIES BOT with Firebase Realtime Database catalogue")
