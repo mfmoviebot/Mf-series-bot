@@ -8,14 +8,14 @@ import json
 import logging
 import os
 import secrets
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import time
 import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 import firebase_admin
 from firebase_admin import credentials, db as firebase_db
-from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram import BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.constants import ChatAction, ParseMode
 from telegram.error import TelegramError, RetryAfter
 from telegram.ext import (
@@ -29,6 +29,8 @@ SEARCH_PAGE_SIZE = 10
 SEARCH_MAX_RESULTS = 500
 SEARCH_SESSION_TTL = 3600
 SEARCH_SESSION_LIMIT = 50
+FREE_DAILY_FILE_LIMIT = 10
+FREE_QUOTA_TIMEZONE = timezone(timedelta(hours=5, minutes=30))
 DEFAULT_START_MESSAGE = (
     "✨ <b>Welcome to MF SERIES BOT</b> ✨\n\n"
     "Your premium series-file finder. Search by series name and choose the file you need.\n\n"
@@ -92,6 +94,54 @@ def admin_exists(db, user_id: int) -> bool:
 
 def is_admin(db, user_id: int) -> bool:
     return admin_exists(db, user_id)
+
+
+def is_premium(db, user_id: int) -> bool:
+    record = ref(db, f"premium/{user_id}").get()
+    try:
+        return isinstance(record, dict) and float(record.get("expires_at", 0)) > time.time()
+    except (TypeError, ValueError):
+        return False
+
+
+def grant_premium(db, user_id: int, days: int, granted_by: int) -> float:
+    expires_at = time.time() + days * 86400
+    ref(db, f"premium/{user_id}").set({
+        "user_id": user_id,
+        "expires_at": expires_at,
+        "duration_days": days,
+        "granted_by": granted_by,
+        "granted_at": time.time(),
+    })
+    return expires_at
+
+
+def reserve_daily_file(db, user_id: int) -> bool:
+    day = datetime.now(FREE_QUOTA_TIMEZONE).date().isoformat()
+    decision = {"allowed": False}
+
+    def reserve(current):
+        current = current if isinstance(current, dict) and current.get("date") == day else {"date": day, "count": 0}
+        count = int(current.get("count", 0) or 0)
+        if count >= FREE_DAILY_FILE_LIMIT:
+            decision["allowed"] = False
+            return current
+        decision["allowed"] = True
+        return {"date": day, "count": count + 1}
+
+    result = ref(db, f"daily_downloads/{user_id}").transaction(reserve)
+    return decision["allowed"] and isinstance(result, dict) and result.get("date") == day
+
+
+def release_daily_file(db, user_id: int) -> None:
+    day = datetime.now(FREE_QUOTA_TIMEZONE).date().isoformat()
+
+    def release(current):
+        if not isinstance(current, dict) or current.get("date") != day:
+            return current
+        return {"date": day, "count": max(0, int(current.get("count", 0) or 0) - 1)}
+
+    ref(db, f"daily_downloads/{user_id}").transaction(release)
 
 
 def normalize_search_text(value: str) -> str:
@@ -411,15 +461,56 @@ async def ping_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
 
 
 async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    text = "Send a series title to search. Use /start to begin."
+    text = "Send a series title to search. Use /start to begin.\nUse /buy_premium to view Premium purchase details."
     if update.effective_user and await asyncio.to_thread(
         is_admin, context.application.bot_data["db"], update.effective_user.id
     ):
         text += "\n\n" + admin_help()
+        text += "\n/get_premium — grant Premium to a user for a number of days"
+        text += "\n/set_premium_price &lt;price&gt; /set_premium_contact &lt;@username&gt; — configure purchase details"
     await reply_with_cleanup(update.message, context, text, parse_mode=ParseMode.HTML)
 
 
+async def handle_premium_input(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool:
+    pending = context.user_data.get("premium_grant_flow")
+    if not pending:
+        return False
+    user = update.effective_user
+    message = update.effective_message
+    if not user or not await asyncio.to_thread(is_admin, context.application.bot_data["db"], user.id):
+        context.user_data.pop("premium_grant_flow", None)
+        return False
+    value = (message.text or "").strip() if message else ""
+    if pending.get("state") == "user_id":
+        if not value.isdigit() or int(value) <= 0:
+            await reply_with_cleanup(message, context, "Enter a valid numeric Telegram user ID, or use /cancel.")
+            return True
+        pending["user_id"] = int(value)
+        pending["state"] = "days"
+        await reply_with_cleanup(message, context, "How many days should Premium last? Enter a whole number of days.")
+        return True
+    if pending.get("state") == "days":
+        if not value.isdigit() or not 1 <= int(value) <= 36500:
+            await reply_with_cleanup(message, context, "Enter a number of days from 1 to 36500, or use /cancel.")
+            return True
+        pending["days"] = int(value)
+        pending["state"] = "confirm"
+        keyboard = InlineKeyboardMarkup([[
+            InlineKeyboardButton("OK", callback_data="pconfirm", style="success"),
+            InlineKeyboardButton("Cancel", callback_data="pcancel", style="danger"),
+        ]])
+        await reply_with_cleanup(
+            message, context,
+            f"Grant Premium to user <code>{pending['user_id']}</code> for <b>{pending['days']} days</b>?",
+            parse_mode=ParseMode.HTML, reply_markup=keyboard,
+        )
+        return True
+    return True
+
+
 async def search(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if await handle_premium_input(update, context):
+        return
     await asyncio.to_thread(register_user, context.application.bot_data["db"], update.effective_user, update.effective_chat)
     await context.bot.send_chat_action(chat_id=update.effective_chat.id, action=ChatAction.TYPING)
     query = (update.message.text or "").strip()
@@ -432,7 +523,7 @@ async def search(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await reply_with_cleanup(update.message, context, f"No files found for <b>{html.escape(query)}</b>.", parse_mode=ParseMode.HTML)
         return
     token = create_search_session(context, update.effective_user.id, query, rows)
-    text, keyboard = await make_search_page(context, db, query, rows, token, 0)
+    text, keyboard = await make_search_page(context, db, query, rows, token, 0, update.effective_user.id)
     await reply_with_cleanup(update.message, context, text, parse_mode=ParseMode.HTML, reply_markup=keyboard)
 
 
@@ -454,7 +545,7 @@ def create_search_session(context: ContextTypes.DEFAULT_TYPE, user_id: int, quer
     return token
 
 
-async def make_search_page(context: ContextTypes.DEFAULT_TYPE, db, query: str, rows: list, token: str, offset: int):
+async def make_search_page(context: ContextTypes.DEFAULT_TYPE, db, query: str, rows: list, token: str, offset: int, user_id: int):
     page_rows = rows[offset:offset + SEARCH_PAGE_SIZE]
     labels = await asyncio.gather(*(search_button_label(context, db, row) for row in page_rows))
     keyboard = [[InlineKeyboardButton(
@@ -473,6 +564,8 @@ async def make_search_page(context: ContextTypes.DEFAULT_TYPE, db, query: str, r
         ))
     if nav:
         keyboard.append(nav)
+    if page_rows and await asyncio.to_thread(is_premium, db, user_id):
+        keyboard.append([InlineKeyboardButton("Send All", callback_data=f"all:{token}:{offset}", style="success")])
     page_number = offset // SEARCH_PAGE_SIZE + 1
     page_count = (len(rows) + SEARCH_PAGE_SIZE - 1) // SEARCH_PAGE_SIZE
     text = (
@@ -508,19 +601,33 @@ async def user_joined(context: ContextTypes.DEFAULT_TYPE, user_id: int) -> bool:
         return False
 
 
-async def send_catalog_file(query, context: ContextTypes.DEFAULT_TYPE, item_id: str) -> None:
+async def send_catalog_file(query, context: ContextTypes.DEFAULT_TYPE, item_id: str) -> bool:
     db = context.application.bot_data["db"]
     item = await asyncio.to_thread(get_file, db, item_id)
     if not item:
         await reply_with_cleanup(query.message, context, "That catalogue file is no longer available.")
-        return
+        return False
+    kind = item.get("media_type")
+    if kind not in {"document", "video", "audio", "animation"}:
+        await reply_with_cleanup(query.message, context, "Unsupported file type; contact an admin.")
+        return False
+    user_id = query.from_user.id
+    premium = await asyncio.to_thread(is_premium, db, user_id)
+    reserved_quota = False
+    if not premium:
+        reserved_quota = await asyncio.to_thread(reserve_daily_file, db, user_id)
+        if not reserved_quota:
+            await reply_with_cleanup(
+                query.message, context,
+                f"Your free limit of {FREE_DAILY_FILE_LIMIT} files per day has been reached. Use /buy_premium for unlimited downloads.",
+            )
+            return False
     chat_id = query.message.chat_id
     args = {
         "chat_id": chat_id,
         "caption": f"{item.get('title', 'Series')}\n\nThis file message will be deleted in 15 minutes.",
     }
     try:
-        kind = item.get("media_type")
         action = ChatAction.UPLOAD_VIDEO if kind in {"video", "animation"} else ChatAction.UPLOAD_DOCUMENT
         await context.bot.send_chat_action(chat_id=chat_id, action=action)
         if kind == "document":
@@ -531,14 +638,15 @@ async def send_catalog_file(query, context: ContextTypes.DEFAULT_TYPE, item_id: 
             sent = await context.bot.send_audio(audio=item["file_id"], **args)
         elif kind == "animation":
             sent = await context.bot.send_animation(animation=item["file_id"], **args)
-        else:
-            await reply_with_cleanup(query.message, context, "Unsupported file type; contact an admin.")
-            return
         await asyncio.to_thread(record_delivery, db)
         await asyncio.to_thread(create_deletion, db, chat_id, sent.message_id)
+        return True
     except TelegramError:
         LOG.exception("Failed sending catalogue document %s", item_id)
+        if reserved_quota:
+            await asyncio.to_thread(release_daily_file, db, user_id)
         await reply_with_cleanup(query.message, context, "Could not send that file. Please tell an admin.")
+        return False
 
 
 async def callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -567,12 +675,73 @@ async def callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         try:
             text, markup = await make_search_page(
                 context, context.application.bot_data["db"], session["query"],
-                session["rows"], token, offset,
+                session["rows"], token, offset, query.from_user.id,
             )
             await query.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=markup)
         except TelegramError:
             LOG.exception("Could not update paginated search results")
             await reply_with_cleanup(query.message, context, "Could not refresh these results. Search again.")
+        return
+
+    if action == "all":
+        try:
+            token, raw_offset = payload.rsplit(":", 1)
+            offset = max(0, int(raw_offset))
+        except (ValueError, AttributeError):
+            await query.answer("This search page is invalid.", show_alert=True)
+            return
+        session = context.application.bot_data.get("search_sessions", {}).get(token)
+        if not session or float(session.get("expires_at", 0)) <= time.time():
+            await query.answer("Search expired. Send the series name again.", show_alert=True)
+            return
+        if session.get("user_id") != query.from_user.id:
+            await query.answer("This search belongs to another user.", show_alert=True)
+            return
+        if not await asyncio.to_thread(is_premium, context.application.bot_data["db"], query.from_user.id):
+            await query.answer("Send All is available to Premium users only.", show_alert=True)
+            return
+        await query.answer("Sending this page's files...")
+        page_rows = session["rows"][offset:offset + SEARCH_PAGE_SIZE]
+        if page_rows and await asyncio.to_thread(force_join_required, context.application.bot_data["db"]):
+            if not await user_joined(context, query.from_user.id):
+                await reply_with_cleanup(
+                    query.message, context,
+                    "Please join the required main channel and then verify your membership.",
+                    reply_markup=join_keyboard(context, page_rows[0]["id"]),
+                )
+                return
+        for index, row in enumerate(page_rows):
+            await send_catalog_file(query, context, row["id"])
+            if index + 1 < len(page_rows):
+                await asyncio.sleep(3)
+        return
+
+    if action in {"pconfirm", "pcancel"}:
+        await query.answer()
+        if not await asyncio.to_thread(is_admin, context.application.bot_data["db"], query.from_user.id):
+            await query.edit_message_text("⛔ Admin only.")
+            return
+        pending = context.user_data.get("premium_grant_flow", {})
+        if action == "pcancel":
+            context.user_data.pop("premium_grant_flow", None)
+            await query.edit_message_text("Premium activation cancelled.")
+            return
+        if pending.get("state") != "confirm":
+            await query.edit_message_text("This Premium confirmation has expired. Start again with /get_premium.")
+            return
+        user_id = int(pending["user_id"])
+        days = int(pending["days"])
+        db = context.application.bot_data["db"]
+        expires_at = await asyncio.to_thread(grant_premium, db, user_id, days, query.from_user.id)
+        context.user_data.pop("premium_grant_flow", None)
+        try:
+            await context.bot.send_message(chat_id=user_id, text="Your account is now Premium active.")
+            notice = f"Premium activated for <code>{user_id}</code> for {days} days."
+        except TelegramError:
+            LOG.info("Could not DM Premium activation to user %s", user_id)
+            notice = f"Premium activated for <code>{user_id}</code> for {days} days, but the bot could not DM them. They must start the bot first."
+        notice += f"\nExpires: {datetime.fromtimestamp(expires_at, timezone.utc).strftime('%Y-%m-%d %H:%M UTC')}"
+        await query.edit_message_text(notice, parse_mode=ParseMode.HTML)
         return
 
     await query.answer()
@@ -641,7 +810,66 @@ async def cancel_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     if not await require_admin(update, context):
         return
     context.user_data.pop("pending_add_title", None)
+    if context.user_data.pop("premium_grant_flow", None) is not None:
+        await reply_with_cleanup(update.message, context, "Premium activation cancelled.")
+        return
     await reply_with_cleanup(update.message, context, "Add cancelled.")
+
+
+async def get_premium_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not await require_admin(update, context):
+        return
+    if not update.effective_chat or update.effective_chat.type != "private":
+        await reply_with_cleanup(update.message, context, "For security, use /get_premium in a private chat with the bot.")
+        return
+    context.user_data["premium_grant_flow"] = {"state": "user_id"}
+    await reply_with_cleanup(update.message, context, "Enter the numeric Telegram user ID to receive Premium, or use /cancel.")
+
+
+async def buy_premium_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    db = context.application.bot_data["db"]
+    price = await asyncio.to_thread(cfg, db, "premium_price", "")
+    username = await asyncio.to_thread(cfg, db, "premium_contact_username", "")
+    if not price or not username:
+        missing = []
+        if not price:
+            missing.append("price")
+        if not username:
+            missing.append("admin username")
+        text = "Premium purchase details are not configured yet (missing " + " and ".join(missing) + ")."
+    else:
+        clean_username = username.lstrip("@")
+        text = (
+            f"Premium price: <b>{html.escape(price)}</b>\n"
+            f"Contact admin: <a href=\"https://t.me/{html.escape(clean_username)}\">@{html.escape(clean_username)}</a>\n"
+            "Payment is arranged manually. The admin activates Premium after confirming payment."
+        )
+    await reply_with_cleanup(update.effective_message, context, text, parse_mode=ParseMode.HTML)
+
+
+async def set_premium_price_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not await require_admin(update, context):
+        return
+    price = " ".join(context.args).strip()
+    if not price:
+        await reply_with_cleanup(update.message, context, "Usage: /set_premium_price <price, including currency>")
+        return
+    await asyncio.to_thread(set_cfg, context.application.bot_data["db"], "premium_price", price)
+    await reply_with_cleanup(update.message, context, f"Premium price saved: <b>{html.escape(price)}</b>", parse_mode=ParseMode.HTML)
+
+
+async def set_premium_contact_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not await require_admin(update, context):
+        return
+    if len(context.args) != 1:
+        await reply_with_cleanup(update.message, context, "Usage: /set_premium_contact <@username>")
+        return
+    username = context.args[0].lstrip("@")
+    if not 5 <= len(username) <= 32 or not all(character.isascii() and (character.isalnum() or character == "_") for character in username):
+        await reply_with_cleanup(update.message, context, "Enter a valid Telegram username, with or without @.")
+        return
+    await asyncio.to_thread(set_cfg, context.application.bot_data["db"], "premium_contact_username", username)
+    await reply_with_cleanup(update.message, context, f"Premium contact saved: @{html.escape(username)}")
 
 
 async def receive_file(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -976,6 +1204,38 @@ async def post_init(app: Application) -> None:
         LOG.warning("FIRST ADMIN SETUP: DM the bot /claim %s (one-time code; do not share)", code)
     else:
         app.bot_data["setup_code"] = ""
+    try:
+        await app.bot.set_my_commands([
+            BotCommand("start", "Start the bot"),
+            BotCommand("help", "Show help and available commands"),
+            BotCommand("ping", "Check whether the bot is online"),
+            BotCommand("buy_premium", "View Premium price and contact details"),
+            BotCommand("admin", "Show admin controls"),
+            BotCommand("claim", "Claim first-admin setup access"),
+            BotCommand("add", "Add a file to the catalogue"),
+            BotCommand("cancel", "Cancel a pending admin operation"),
+            BotCommand("list", "List catalogue files"),
+            BotCommand("delete", "Remove a catalogue file"),
+            BotCommand("set_storage", "Set the archive channel"),
+            BotCommand("dbchannel", "Set the archive channel"),
+            BotCommand("set_start", "Set the welcome message"),
+            BotCommand("set_movie_button", "Set the Movie Bot link"),
+            BotCommand("set_join", "Configure required channel join"),
+            BotCommand("forcejoin", "Control required channel join"),
+            BotCommand("status", "Show bot and database status"),
+            BotCommand("broadcast", "Send a message to bot users"),
+            BotCommand("stop", "Opt out of bot broadcasts"),
+            BotCommand("config", "Show bot configuration"),
+            BotCommand("get_premium", "Grant Premium to a user (admin)"),
+            BotCommand("set_premium_price", "Set Premium price (admin)"),
+            BotCommand("set_premium_contact", "Set Premium contact username (admin)"),
+            BotCommand("admin_add", "Add an admin"),
+            BotCommand("admin_remove", "Remove an admin"),
+            BotCommand("admins", "List admins"),
+            BotCommand("stats", "Show bot statistics"),
+        ])
+    except TelegramError:
+        LOG.exception("Could not set Telegram bot command menu")
     app.create_task(deletion_worker(app), name="realtime-database-timed-message-deletion")
 
 
@@ -1021,8 +1281,12 @@ def main() -> None:
     app.add_handler(CommandHandler("help", help_command))
     app.add_handler(CommandHandler("admin", help_command))
     app.add_handler(CommandHandler("claim", claim_command))
+    app.add_handler(CommandHandler("buy_premium", buy_premium_command))
     app.add_handler(CommandHandler("add", add_command))
     app.add_handler(CommandHandler("cancel", cancel_command))
+    app.add_handler(CommandHandler("get_premium", get_premium_command))
+    app.add_handler(CommandHandler("set_premium_price", set_premium_price_command))
+    app.add_handler(CommandHandler("set_premium_contact", set_premium_contact_command))
     app.add_handler(CommandHandler("list", list_command))
     app.add_handler(CommandHandler("delete", delete_command))
     app.add_handler(CommandHandler("set_storage", set_storage_command))
@@ -1039,7 +1303,7 @@ def main() -> None:
     app.add_handler(CommandHandler("admin_remove", admin_remove_command))
     app.add_handler(CommandHandler("admins", admins_command))
     app.add_handler(CommandHandler("stats", stats_command))
-    app.add_handler(CallbackQueryHandler(callbacks, pattern=r"^(file|check|cancel|page):"))
+    app.add_handler(CallbackQueryHandler(callbacks, pattern=r"^(?:(file|check|cancel|page|all):|(pconfirm|pcancel)$)"))
     app.add_handler(MessageHandler(filters.Document.ALL | filters.VIDEO | filters.AUDIO | filters.ANIMATION, receive_file))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, search))
     LOG.info("Starting MF SERIES BOT with Firebase Realtime Database catalogue")
