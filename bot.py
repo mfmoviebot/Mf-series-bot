@@ -19,8 +19,8 @@ from telegram import BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, Upd
 from telegram.constants import ChatAction, ParseMode
 from telegram.error import TelegramError, RetryAfter
 from telegram.ext import (
-    Application, CallbackQueryHandler, CommandHandler, ContextTypes,
-    MessageHandler, filters,
+    Application, ApplicationHandlerStop, CallbackQueryHandler, CommandHandler, ContextTypes,
+    MessageHandler, TypeHandler, filters,
 )
 
 LOG = logging.getLogger("mf-series-bot")
@@ -142,6 +142,21 @@ def release_daily_file(db, user_id: int) -> None:
         return {"date": day, "count": max(0, int(current.get("count", 0) or 0) - 1)}
 
     ref(db, f"daily_downloads/{user_id}").transaction(release)
+
+
+def daily_file_count(db, user_id: int) -> int:
+    record = ref(db, f"daily_downloads/{user_id}").get()
+    day = datetime.now(FREE_QUOTA_TIMEZONE).date().isoformat()
+    if not isinstance(record, dict) or record.get("date") != day:
+        return 0
+    try:
+        return max(0, int(record.get("count", 0) or 0))
+    except (TypeError, ValueError):
+        return 0
+
+
+def maintenance_enabled(db) -> bool:
+    return cfg(db, "bot_maintenance_mode", "false").casefold() in {"1", "true", "yes", "on"}
 
 
 def normalize_search_text(value: str) -> str:
@@ -409,6 +424,22 @@ async def send_to_chat_with_cleanup(context: ContextTypes.DEFAULT_TYPE, **kwargs
     return sent
 
 
+async def maintenance_gate(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    user = update.effective_user
+    if not user:
+        return
+    db = context.application.bot_data["db"]
+    if await asyncio.to_thread(is_admin, db, user.id):
+        return
+    if not await asyncio.to_thread(maintenance_enabled, db):
+        return
+    if update.callback_query:
+        await update.callback_query.answer("Maintenance is in progress. Please wait.", show_alert=True)
+    elif update.effective_message:
+        await reply_with_cleanup(update.effective_message, context, "Maintenance is in progress. Please wait.")
+    raise ApplicationHandlerStop
+
+
 async def require_admin(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool:
     user = update.effective_user
     db = context.application.bot_data["db"]
@@ -461,13 +492,14 @@ async def ping_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
 
 
 async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    text = "Send a series title to search. Use /start to begin.\nUse /buy_premium to view Premium purchase details."
+    text = "Send a series title to search. Use /start to begin.\nUse /my_plan to check your plan.\nUse /buy_premium to view Premium purchase details."
     if update.effective_user and await asyncio.to_thread(
         is_admin, context.application.bot_data["db"], update.effective_user.id
     ):
         text += "\n\n" + admin_help()
         text += "\n/get_premium — grant Premium to a user for a number of days"
         text += "\n/set_premium_price &lt;price&gt; /set_premium_contact &lt;@username&gt; — configure purchase details"
+        text += "\n/bot_off /bot_on — enable or disable maintenance mode"
     await reply_with_cleanup(update.message, context, text, parse_mode=ParseMode.HTML)
 
 
@@ -564,7 +596,7 @@ async def make_search_page(context: ContextTypes.DEFAULT_TYPE, db, query: str, r
         ))
     if nav:
         keyboard.append(nav)
-    if page_rows and await asyncio.to_thread(is_premium, db, user_id):
+    if page_rows:
         keyboard.append([InlineKeyboardButton("Send All", callback_data=f"all:{token}:{offset}", style="success")])
     page_number = offset // SEARCH_PAGE_SIZE + 1
     page_count = (len(rows) + SEARCH_PAGE_SIZE - 1) // SEARCH_PAGE_SIZE
@@ -653,8 +685,8 @@ async def callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     query = update.callback_query
     await asyncio.to_thread(register_user, context.application.bot_data["db"], query.from_user, query.message.chat)
     try:
-        action, payload = query.data.split(":", 1)
-    except (AttributeError, ValueError):
+        action, separator, payload = query.data.partition(":")
+    except (AttributeError, TypeError):
         await query.answer()
         return
     if action == "page":
@@ -698,7 +730,7 @@ async def callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             await query.answer("This search belongs to another user.", show_alert=True)
             return
         if not await asyncio.to_thread(is_premium, context.application.bot_data["db"], query.from_user.id):
-            await query.answer("Send All is available to Premium users only.", show_alert=True)
+            await query.answer("Purchase Premium to use Send All. Use /buy_premium for details.", show_alert=True)
             return
         await query.answer("Sending this page's files...")
         page_rows = session["rows"][offset:offset + SEARCH_PAGE_SIZE]
@@ -843,6 +875,29 @@ async def buy_premium_command(update: Update, context: ContextTypes.DEFAULT_TYPE
             f"Premium price: <b>{html.escape(price)}</b>\n"
             f"Contact admin: <a href=\"https://t.me/{html.escape(clean_username)}\">@{html.escape(clean_username)}</a>\n"
             "Payment is arranged manually. The admin activates Premium after confirming payment."
+        )
+    await reply_with_cleanup(update.effective_message, context, text, parse_mode=ParseMode.HTML)
+
+
+async def my_plan_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    user = update.effective_user
+    if not user:
+        return
+    db = context.application.bot_data["db"]
+    if await asyncio.to_thread(is_premium, db, user.id):
+        record = await asyncio.to_thread(lambda: ref(db, f"premium/{user.id}").get())
+        expires_at = float(record.get("expires_at", 0)) if isinstance(record, dict) else 0
+        days_left = max(1, int((expires_at - time.time() + 86399) // 86400))
+        expires_text = datetime.fromtimestamp(expires_at, timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+        text = f"<b>Current plan:</b> Premium\nExpires: {expires_text}\nDays remaining: {days_left}\nDownloads: Unlimited"
+    else:
+        used = await asyncio.to_thread(daily_file_count, db, user.id)
+        remaining = max(0, FREE_DAILY_FILE_LIMIT - used)
+        text = (
+            "<b>Current plan:</b> Free\n"
+            f"Today's downloads: {used}/{FREE_DAILY_FILE_LIMIT}\n"
+            f"Remaining today: {remaining}\n"
+            "Resets at midnight India time. Use /buy_premium for unlimited downloads."
         )
     await reply_with_cleanup(update.effective_message, context, text, parse_mode=ParseMode.HTML)
 
@@ -1146,6 +1201,37 @@ async def stats_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     await reply_with_cleanup(update.message, context, f"Catalogue records: {total}\nDeletion queue is stored in Realtime Database.")
 
 
+async def bot_off_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not await require_admin(update, context):
+        return
+    await asyncio.to_thread(set_cfg, context.application.bot_data["db"], "bot_maintenance_mode", "true")
+    await reply_with_cleanup(update.message, context, "Maintenance mode is ON. Non-admin users will be asked to wait.")
+
+
+async def bot_on_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not await require_admin(update, context):
+        return
+    db = context.application.bot_data["db"]
+    await asyncio.to_thread(set_cfg, db, "bot_maintenance_mode", "false")
+    chats = await asyncio.to_thread(user_chat_ids, db)
+    sent = failed = 0
+    for chat_id in chats:
+        try:
+            await send_to_chat_with_cleanup(context, chat_id=int(chat_id), text="The bot is now active.")
+            sent += 1
+        except RetryAfter as exc:
+            await asyncio.sleep(float(exc.retry_after) + 1)
+            try:
+                await send_to_chat_with_cleanup(context, chat_id=int(chat_id), text="The bot is now active.")
+                sent += 1
+            except TelegramError:
+                failed += 1
+        except TelegramError:
+            failed += 1
+        await asyncio.sleep(0.05)
+    await reply_with_cleanup(update.message, context, f"Bot is active. Notification sent: {sent}; failed: {failed}.")
+
+
 async def broadcast_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not await require_admin(update, context):
         return
@@ -1210,6 +1296,7 @@ async def post_init(app: Application) -> None:
             BotCommand("help", "Show help and available commands"),
             BotCommand("ping", "Check whether the bot is online"),
             BotCommand("buy_premium", "View Premium price and contact details"),
+            BotCommand("my_plan", "Show your current plan and download usage"),
             BotCommand("admin", "Show admin controls"),
             BotCommand("claim", "Claim first-admin setup access"),
             BotCommand("add", "Add a file to the catalogue"),
@@ -1229,6 +1316,8 @@ async def post_init(app: Application) -> None:
             BotCommand("get_premium", "Grant Premium to a user (admin)"),
             BotCommand("set_premium_price", "Set Premium price (admin)"),
             BotCommand("set_premium_contact", "Set Premium contact username (admin)"),
+            BotCommand("bot_off", "Enable maintenance mode (admin)"),
+            BotCommand("bot_on", "Disable maintenance mode (admin)"),
             BotCommand("admin_add", "Add an admin"),
             BotCommand("admin_remove", "Remove an admin"),
             BotCommand("admins", "List admins"),
@@ -1276,17 +1365,21 @@ def main() -> None:
     app = Application.builder().token(token).post_init(post_init).build()
     app.bot_data["db"] = db
     app.bot_data["claim_lock"] = asyncio.Lock()
+    app.add_handler(TypeHandler(Update, maintenance_gate), group=-1)
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("ping", ping_command))
     app.add_handler(CommandHandler("help", help_command))
     app.add_handler(CommandHandler("admin", help_command))
     app.add_handler(CommandHandler("claim", claim_command))
     app.add_handler(CommandHandler("buy_premium", buy_premium_command))
+    app.add_handler(CommandHandler("my_plan", my_plan_command))
     app.add_handler(CommandHandler("add", add_command))
     app.add_handler(CommandHandler("cancel", cancel_command))
     app.add_handler(CommandHandler("get_premium", get_premium_command))
     app.add_handler(CommandHandler("set_premium_price", set_premium_price_command))
     app.add_handler(CommandHandler("set_premium_contact", set_premium_contact_command))
+    app.add_handler(CommandHandler("bot_off", bot_off_command))
+    app.add_handler(CommandHandler("bot_on", bot_on_command))
     app.add_handler(CommandHandler("list", list_command))
     app.add_handler(CommandHandler("delete", delete_command))
     app.add_handler(CommandHandler("set_storage", set_storage_command))
