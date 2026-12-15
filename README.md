@@ -63,13 +63,6 @@ python3 -m venv .venv
 .venv/bin/pip install -r requirements-importer.txt
 ```
 
-On Windows PowerShell, use:
-
-```powershell
-py -m venv .venv
-.\.venv\Scripts\python.exe -m pip install -r requirements-importer.txt
-```
-
 Run a dry scan first. It reads the selected histories but does not forward files or modify the checkpoint:
 
 ```bash
@@ -85,8 +78,6 @@ Then choose the registered channel IDs at `/import_storage`, run the importer wi
 The importer reads each channel oldest to newest, waits at least three seconds between files, pauses for Telegram flood-waits, and saves local progress to `telegram_import_checkpoint.json`. Rerun the same command after interruption to resume. At that pace, 200,000 file posts take about seven days, before flood-waits and non-file history are counted. It may forward a file again after an abrupt stop; the bot skips catalogue duplicates using the indexed Telegram file-ID lookup.
 
 The bot stores the selected channels and progress in Firebase. A bot process restart does not erase the import session; after the bot is responding again, the local importer can resume from its checkpoint. Keep the bot running during import. The session remains active until `/finish_import` or `/cancel`.
-
-If the bot host is unavailable, pause the local importer. Telegram keeps pending Bot API updates for no longer than 24 hours ([Bot API update delivery](https://core.telegram.org/bots/api#receiving-updates)). Resume after the bot is responding again.
 
 Protected-content posts may not be forwardable. The importer does not download media or bypass Telegram restrictions. A bulk import has not been run as part of these code changes.
 
