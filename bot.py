@@ -7,6 +7,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import secrets
 from datetime import datetime, timedelta, timezone
 import time
@@ -80,6 +81,61 @@ def cfg(db, key: str, default: str = "") -> str:
 
 def set_cfg(db, key: str, value: str) -> None:
     ref(db, f"config/{key}").set(value)
+
+
+def get_removed_text(db) -> list[str]:
+    value = ref(db, "config/remove_text").get()
+    if isinstance(value, dict):
+        value = [value[key] for key in sorted(value, key=lambda key: str(key))]
+    elif isinstance(value, str):
+        value = [value]
+    if not isinstance(value, list):
+        return []
+    result = []
+    seen = set()
+    for item in value:
+        if not isinstance(item, str):
+            continue
+        item = item.strip()
+        key = item.casefold()
+        if item and key not in seen:
+            result.append(item)
+            seen.add(key)
+    return result
+
+
+def add_removed_text(db, text: str) -> bool:
+    text = text.strip()
+    terms = get_removed_text(db)
+    if any(term.casefold() == text.casefold() for term in terms):
+        return False
+    terms.append(text)
+    ref(db, "config/remove_text").set(terms)
+    return True
+
+
+def edit_removed_text(db, old_text: str, new_text: str) -> bool:
+    terms = get_removed_text(db)
+    index = next((i for i, term in enumerate(terms) if term.casefold() == old_text.casefold()), None)
+    if index is None:
+        return False
+    terms.pop(index)
+    new_text = new_text.strip()
+    if new_text and not any(term.casefold() == new_text.casefold() for term in terms):
+        terms.insert(index, new_text)
+    ref(db, "config/remove_text").set(terms)
+    return True
+
+
+def filter_display_text(db, text: str) -> str:
+    """Remove configured literal terms from user-visible titles, not stored titles."""
+    result = str(text or "")
+    for term in sorted(get_removed_text(db), key=len, reverse=True):
+        result = re.sub(re.escape(term), "", result, flags=re.IGNORECASE)
+    result = re.sub(r"\s+", " ", result)
+    result = re.sub(r"\s+([,.;:!?])", r"\1", result)
+    result = result.strip(" \t\r\n._-–—|@")
+    return result or "File"
 
 
 def force_join_required(db) -> bool:
@@ -291,7 +347,9 @@ async def search_button_label(context: ContextTypes.DEFAULT_TYPE, db, row: dict)
                 await asyncio.to_thread(ref(db, f"files/{row['id']}").update, {"file_size": size})
         except TelegramError:
             LOG.info("Could not retrieve size for catalogue item %s", row.get("id"))
-    title = str(row.get("title", "File")).replace("\n", " ").strip()
+    title = await asyncio.to_thread(
+        filter_display_text, db, str(row.get("title", "File")).replace("\n", " ")
+    )
     return f"[{format_file_size(size)}] {title}"[:64]
 
 
@@ -509,6 +567,8 @@ def admin_help() -> str:
         "/cancel — cancel pending add\n"
         "/list [keyword] — list active catalogue files\n"
         "/delete &lt;document ID&gt; — remove a file from search\n"
+        "/remove_text [text] — save text/usernames to hide from result buttons and captions\n"
+        "/edit_text [old text | new text] — edit or remove a saved hidden-text term\n"
         "/set_join &lt;channel ID&gt; [join URL] — set the required channel\n"
         "/forcejoin on|off|set &lt;channel ID&gt; [join URL] — toggle/configure join gate\n"
         "/set_storage or /dbchannel &lt;channel ID or off&gt; — file archive channel\n"
@@ -629,6 +689,8 @@ async def handle_premium_input(update: Update, context: ContextTypes.DEFAULT_TYP
 
 
 async def search(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if await handle_text_filter_input(update, context):
+        return
     if await handle_premium_input(update, context):
         return
     await asyncio.to_thread(register_user, context.application.bot_data["db"], update.effective_user, update.effective_chat)
@@ -645,6 +707,51 @@ async def search(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     token = create_search_session(context, update.effective_user.id, query, rows)
     text, keyboard = await make_search_page(context, db, query, rows, token, 0, update.effective_user.id)
     await reply_with_cleanup(update.message, context, text, parse_mode=ParseMode.HTML, reply_markup=keyboard)
+
+
+async def handle_text_filter_input(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool:
+    flow = context.user_data.get("text_filter_flow")
+    if not flow:
+        return False
+    message = update.effective_message
+    user = update.effective_user
+    db = context.application.bot_data["db"]
+    if not user or not await asyncio.to_thread(is_admin, db, user.id):
+        context.user_data.pop("text_filter_flow", None)
+        return False
+    value = (message.text or "").strip() if message else ""
+    if not value or len(value) > 128:
+        await reply_with_cleanup(message, context, "Enter non-empty text up to 128 characters, or use /cancel.")
+        return True
+
+    state = flow.get("state")
+    if state == "add":
+        added = await asyncio.to_thread(add_removed_text, db, value)
+        context.user_data.pop("text_filter_flow", None)
+        text = f"Saved <code>{html.escape(value)}</code> for removal from result buttons and file captions." if added else "That text is already in the removal list."
+        await reply_with_cleanup(message, context, text, parse_mode=ParseMode.HTML)
+        return True
+
+    if state == "edit_old":
+        terms = await asyncio.to_thread(get_removed_text, db)
+        old = next((term for term in terms if term.casefold() == value.casefold()), None)
+        if old is None:
+            current = ", ".join(terms) if terms else "(empty)"
+            await reply_with_cleanup(message, context, f"That text is not saved. Current removal list: {html.escape(current)}. Enter an exact saved text, or use /cancel.", parse_mode=ParseMode.HTML)
+            return True
+        flow.update({"state": "edit_new", "old_text": old})
+        await reply_with_cleanup(message, context, f"Send the replacement text for <code>{html.escape(old)}</code>. To remove it instead, use /edit_text <code>{html.escape(old)}</code> | and leave the part after | blank.", parse_mode=ParseMode.HTML)
+        return True
+
+    if state == "edit_new":
+        old = flow["old_text"]
+        changed = await asyncio.to_thread(edit_removed_text, db, old, value)
+        context.user_data.pop("text_filter_flow", None)
+        text = f"Updated removal text from <code>{html.escape(old)}</code> to <code>{html.escape(value)}</code>." if changed else "That saved text could not be found; no change was made."
+        await reply_with_cleanup(message, context, text, parse_mode=ParseMode.HTML)
+        return True
+    context.user_data.pop("text_filter_flow", None)
+    return False
 
 
 def create_search_session(context: ContextTypes.DEFAULT_TYPE, user_id: int, query: str, rows: list) -> str:
@@ -744,9 +851,10 @@ async def send_catalog_file(query, context: ContextTypes.DEFAULT_TYPE, item_id: 
             )
             return False
     chat_id = query.message.chat_id
+    display_title = await asyncio.to_thread(filter_display_text, db, item.get("title", "Series"))
     args = {
         "chat_id": chat_id,
-        "caption": f"{item.get('title', 'Series')}\n\nEnjoy your file. This delivery will be removed automatically after 15 minutes.",
+        "caption": f"{display_title}\n\nEnjoy your file. This delivery will be removed automatically after 15 minutes.",
     }
     try:
         action = ChatAction.UPLOAD_VIDEO if kind in {"video", "animation"} else ChatAction.UPLOAD_DOCUMENT
@@ -992,10 +1100,14 @@ async def cancel_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     if not await require_admin(update, context):
         return
     context.user_data.pop("pending_add_title", None)
+    cancelled_text_flow = context.user_data.pop("text_filter_flow", None) is not None
     cancelled_premium_flow = False
     for key in ("premium_grant_flow", "premium_edit_flow"):
         if context.user_data.pop(key, None) is not None:
             cancelled_premium_flow = True
+    if cancelled_text_flow:
+        await reply_with_cleanup(update.message, context, "Text-filter update cancelled. No changes were made.")
+        return
     if cancelled_premium_flow:
         await reply_with_cleanup(update.message, context, "Premium update cancelled. No account changes were made.")
         return
@@ -1222,6 +1334,56 @@ async def delete_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         await reply_with_cleanup(update.message, context, "Catalogue item not found.")
         return
     await reply_with_cleanup(update.message, context, "Item removed from search.")
+
+
+async def remove_text_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not await require_admin(update, context):
+        return
+    if not update.effective_chat or update.effective_chat.type != "private":
+        await reply_with_cleanup(update.message, context, "For privacy, use /remove_text in a private chat with the bot.")
+        return
+    context.user_data.pop("text_filter_flow", None)
+    value = " ".join(context.args).strip()
+    if not value:
+        context.user_data["text_filter_flow"] = {"state": "add"}
+        await reply_with_cleanup(update.message, context, "Send the exact text or username to hide from result buttons and delivered captions. Use /cancel to stop.")
+        return
+    if len(value) > 128:
+        await reply_with_cleanup(update.message, context, "Removal text must be 128 characters or fewer.")
+        return
+    added = await asyncio.to_thread(add_removed_text, context.application.bot_data["db"], value)
+    text = f"Saved <code>{html.escape(value)}</code> for removal from result buttons and file captions." if added else "That text is already in the removal list."
+    await reply_with_cleanup(update.message, context, text, parse_mode=ParseMode.HTML)
+
+
+async def edit_text_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not await require_admin(update, context):
+        return
+    if not update.effective_chat or update.effective_chat.type != "private":
+        await reply_with_cleanup(update.message, context, "For privacy, use /edit_text in a private chat with the bot.")
+        return
+    context.user_data.pop("text_filter_flow", None)
+    raw = " ".join(context.args).strip()
+    if not raw:
+        terms = await asyncio.to_thread(get_removed_text, context.application.bot_data["db"])
+        context.user_data["text_filter_flow"] = {"state": "edit_old"}
+        current = ", ".join(terms) if terms else "(empty)"
+        await reply_with_cleanup(update.message, context, f"Saved removal text: {html.escape(current)}\nEnter the exact text to edit, or use /cancel.", parse_mode=ParseMode.HTML)
+        return
+    old_text, separator, new_text = raw.partition("|")
+    old_text, new_text = old_text.strip(), new_text.strip()
+    if not separator or not old_text or len(old_text) > 128 or len(new_text) > 128:
+        await reply_with_cleanup(update.message, context, "Usage: /edit_text <old text> | <new text>. Leave the new text blank to remove the old term.")
+        return
+    changed = await asyncio.to_thread(edit_removed_text, context.application.bot_data["db"], old_text, new_text)
+    if not changed:
+        await reply_with_cleanup(update.message, context, f"<code>{html.escape(old_text)}</code> is not in the removal list.", parse_mode=ParseMode.HTML)
+        return
+    if new_text:
+        text = f"Updated removal text from <code>{html.escape(old_text)}</code> to <code>{html.escape(new_text)}</code>."
+    else:
+        text = f"Removed <code>{html.escape(old_text)}</code> from the removal list."
+    await reply_with_cleanup(update.message, context, text, parse_mode=ParseMode.HTML)
 
 
 async def set_storage_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1528,6 +1690,8 @@ async def post_init(app: Application) -> None:
             BotCommand("cancel", "Cancel a pending admin operation"),
             BotCommand("list", "List catalogue files"),
             BotCommand("delete", "Remove a catalogue file"),
+            BotCommand("remove_text", "Hide unwanted text in file results and captions"),
+            BotCommand("edit_text", "Edit or remove hidden-text terms"),
             BotCommand("set_storage", "Set the archive channel"),
             BotCommand("dbchannel", "Set the archive channel"),
             BotCommand("set_start", "Set the welcome message"),
@@ -1613,6 +1777,8 @@ def main() -> None:
     app.add_handler(CommandHandler("bot_on", bot_on_command))
     app.add_handler(CommandHandler("list", list_command))
     app.add_handler(CommandHandler("delete", delete_command))
+    app.add_handler(CommandHandler("remove_text", remove_text_command))
+    app.add_handler(CommandHandler("edit_text", edit_text_command))
     app.add_handler(CommandHandler("set_storage", set_storage_command))
     app.add_handler(CommandHandler("dbchannel", set_storage_command))
     app.add_handler(CommandHandler("set_start", set_start_command))
