@@ -23,9 +23,12 @@ The worker listens on Render's `PORT` with `/health`. Search shows a typing indi
 - `/claim <one-time code>` — optional first-admin setup if no Render `ADMIN_IDS` is configured
 - `/add <series title>` — then send/forward a document, video, audio, or animation; upload is stored in `/files` in RTDB automatically
 - `/cancel`
+- `/import_storage` — start a private, admin-only backfill session for older archive-channel posts; forward those posts to the bot, then use `/finish_import` (or `/cancel`)
+- `/finish_import` — report the imported/skipped totals and close the backfill session
 - `/list [keyword]`
 - `/delete <RTDB key>`
 - `/set_storage <channel ID or off>` or `/dbchannel <channel ID or off>` — configure database/archive channel; bot must be an administrator there to receive posts. Forward/upload files directly into this channel to auto-add them to RTDB; caption is used as title, otherwise the filename is used
+- Telegram’s Bot API cannot fetch a channel’s old message history on demand. To backfill existing posts, use `/import_storage` in a private chat and manually forward the old posts from the configured archive channel to the bot. It accepts only forwarded posts from that channel, skips files already in the catalogue, and expires after two hours. New files posted in the configured archive channel continue to be added automatically.
 - `/set_start <welcome text>` — change the welcome copy shown by `/start`; `/set_start default` restores the default
 - `/set_movie_button <@username or Telegram link or off>` — change or disable the green `Movie Bot` button shown by `/start`; defaults to `@mf_movie_bor`
 - `/set_join <channel ID or off> [join URL]` or `/forcejoin ...` — required channel; bot must be admin to verify membership

@@ -270,6 +270,14 @@ def message_media(message):
     return None, None, None, 0
 
 
+def forwarded_channel_id(message) -> str:
+    """Return the source channel ID for a forwarded channel post, if present."""
+    origin = getattr(message, "forward_origin", None)
+    channel = getattr(origin, "chat", None)
+    channel_id = getattr(channel, "id", None)
+    return str(channel_id) if channel_id is not None else ""
+
+
 def format_file_size(size: int) -> str:
     if not size or size < 0:
         return "?"
@@ -507,6 +515,8 @@ def admin_help() -> str:
         "/claim &lt;one-time code&gt; — first-admin setup (code is in Render logs)\n"
         "/add &lt;series title&gt; — then send/forward a file\n"
         "/cancel — cancel pending add\n"
+        "/import_storage — backfill files forwarded from the archive channel\n"
+        "/finish_import — finish an archive backfill session\n"
         "/list [keyword] — list active catalogue files\n"
         "/delete &lt;document ID&gt; — remove a file from search\n"
         "/set_join &lt;channel ID&gt; [join URL] — set the required channel\n"
@@ -977,6 +987,9 @@ async def claim_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
 async def add_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not await require_admin(update, context):
         return
+    if context.user_data.get("storage_import_flow"):
+        await reply_with_cleanup(update.message, context, "Finish or cancel the archive import before starting a single-file addition.")
+        return
     title = " ".join(context.args).strip()
     if not title:
         await reply_with_cleanup(update.message, context, "Usage: /add <series title>, then send or forward the file.")
@@ -988,18 +1001,71 @@ async def add_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     )
 
 
+async def import_storage_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not await require_admin(update, context):
+        return
+    if not update.effective_chat or update.effective_chat.type != "private":
+        await reply_with_cleanup(update.message, context, "For privacy, start /import_storage in a private chat with the bot.")
+        return
+    if context.user_data.get("storage_import_flow"):
+        await reply_with_cleanup(update.message, context, "An archive import is already in progress. Use /finish_import to close it or /cancel to stop it.")
+        return
+    if context.user_data.get("pending_add_title"):
+        await reply_with_cleanup(update.message, context, "Finish or cancel the current /add operation before starting an archive import.")
+        return
+    db = context.application.bot_data["db"]
+    storage_channel = await asyncio.to_thread(cfg, db, "storage_channel_id")
+    try:
+        channel_id = int(storage_channel)
+        if channel_id >= 0:
+            raise ValueError("A Telegram channel ID is negative")
+    except (TypeError, ValueError):
+        await reply_with_cleanup(update.message, context, "Set the archive channel using its numeric Telegram channel ID first: /set_storage <channel ID>.")
+        return
+    context.user_data["storage_import_flow"] = {
+        "started_at": time.time(),
+        "imported": 0,
+        "skipped": 0,
+    }
+    await reply_with_cleanup(
+        update.message, context,
+        "Archive import is ready. Telegram bots can’t read older channel history on demand, so forward the existing file posts from your archive channel to this private chat. I’ll add matching files to the catalogue and skip duplicates. When finished, use /finish_import; use /cancel to stop. The session expires after 2 hours.",
+    )
+
+
+async def finish_import_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not await require_admin(update, context):
+        return
+    if not update.effective_chat or update.effective_chat.type != "private":
+        await reply_with_cleanup(update.message, context, "For privacy, use /finish_import in a private chat with the bot.")
+        return
+    flow = context.user_data.pop("storage_import_flow", None)
+    if not flow:
+        await reply_with_cleanup(update.message, context, "There is no archive import in progress.")
+        return
+    await reply_with_cleanup(
+        update.message, context,
+        f"Archive import finished: {flow.get('imported', 0)} files added, {flow.get('skipped', 0)} duplicates or unrelated items skipped.",
+    )
+
+
 async def cancel_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not await require_admin(update, context):
         return
-    context.user_data.pop("pending_add_title", None)
-    cancelled_premium_flow = False
+    cancelled = []
+    if context.user_data.pop("pending_add_title", None) is not None:
+        cancelled.append("File addition cancelled.")
     for key in ("premium_grant_flow", "premium_edit_flow"):
         if context.user_data.pop(key, None) is not None:
-            cancelled_premium_flow = True
-    if cancelled_premium_flow:
-        await reply_with_cleanup(update.message, context, "Premium update cancelled. No account changes were made.")
-        return
-    await reply_with_cleanup(update.message, context, "Add cancelled.")
+            cancelled.append("Premium update cancelled; no account changes were made.")
+    import_flow = context.user_data.pop("storage_import_flow", None)
+    if import_flow is not None:
+        cancelled.append(
+            f"Archive import stopped: {import_flow.get('imported', 0)} files added, {import_flow.get('skipped', 0)} duplicates or unrelated items skipped."
+        )
+    if not cancelled:
+        cancelled.append("There is no pending admin operation to cancel.")
+    await reply_with_cleanup(update.message, context, "\n".join(cancelled))
 
 
 async def get_premium_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1160,6 +1226,39 @@ async def receive_file(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         return
 
     storage_channel = cfg(db, "storage_channel_id")
+    import_flow = (context.user_data or {}).get("storage_import_flow")
+    if import_flow and message.chat.type == "private":
+        user = update.effective_user
+        if time.time() - float(import_flow.get("started_at", 0)) > 7200:
+            context.user_data.pop("storage_import_flow", None)
+            await reply_with_cleanup(message, context, "The archive import session expired. Start again with /import_storage if you still have files to import.")
+            return
+        if not user or not await asyncio.to_thread(is_admin, db, user.id):
+            context.user_data.pop("storage_import_flow", None)
+            return
+        if not storage_channel or forwarded_channel_id(message) != storage_channel:
+            import_flow["skipped"] = int(import_flow.get("skipped", 0)) + 1
+            await reply_with_cleanup(message, context, "Please forward files from the configured archive channel while the import session is active. This item was not added.")
+            return
+        if await asyncio.to_thread(file_id_exists, db, file_id):
+            import_flow["skipped"] = int(import_flow.get("skipped", 0)) + 1
+        else:
+            title = (message.caption or "").strip()
+            if not title and file_name:
+                title = os.path.splitext(file_name)[0].strip()
+            if not title:
+                title = "Untitled file"
+            doc_id = await asyncio.to_thread(save_file, db, title, media_type, file_id, user.id, file_size or 0)
+            import_flow["imported"] = int(import_flow.get("imported", 0)) + 1
+            LOG.info("Imported forwarded archive item %s as catalogue record %s", file_id, doc_id)
+        handled = int(import_flow.get("imported", 0)) + int(import_flow.get("skipped", 0))
+        if handled % 10 == 0:
+            await reply_with_cleanup(
+                message, context,
+                f"Archive import progress: {import_flow.get('imported', 0)} added, {import_flow.get('skipped', 0)} skipped. Continue forwarding, or use /finish_import when done.",
+            )
+        return
+
     if storage_channel and str(message.chat_id) == storage_channel:
         # The bot must be an administrator in the archive channel to receive
         # channel_post updates. Ignore the bot's own /add copy messages.
@@ -1525,6 +1624,8 @@ async def post_init(app: Application) -> None:
             BotCommand("admin", "Show admin controls"),
             BotCommand("claim", "Claim first-admin setup access"),
             BotCommand("add", "Add a file to the catalogue"),
+            BotCommand("import_storage", "Import old archive files (admin)"),
+            BotCommand("finish_import", "Finish archive import (admin)"),
             BotCommand("cancel", "Cancel a pending admin operation"),
             BotCommand("list", "List catalogue files"),
             BotCommand("delete", "Remove a catalogue file"),
@@ -1602,6 +1703,8 @@ def main() -> None:
     app.add_handler(CommandHandler("buy_premium", buy_premium_command))
     app.add_handler(CommandHandler("my_plan", my_plan_command))
     app.add_handler(CommandHandler("add", add_command))
+    app.add_handler(CommandHandler("import_storage", import_storage_command))
+    app.add_handler(CommandHandler("finish_import", finish_import_command))
     app.add_handler(CommandHandler("cancel", cancel_command))
     app.add_handler(CommandHandler("get_premium", get_premium_command))
     app.add_handler(CommandHandler("set_premium_price", set_premium_price_command))
