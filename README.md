@@ -50,37 +50,41 @@ The bot's original search scanned only the first 3,000 catalogue records. The ne
 
 Run `/reindex_catalog` once before a large history import. The job reads records in batches, saves its cursor, and resumes after an interruption. Search remains available during the build, but only the first 3,000 catalogue records are scanned until indexing finishes. Confirm completion with `/catalog_index` before importing history.
 
-## Import old channel history from your own computer
+## Import old channel history from your own device
 
 The Telegram Bot API does not provide old channel history. The optional Telethon utility uses your Telegram account locally to read history, then forwards supported file posts to the bot. Register each source channel with `/storage_add` first. Your Telegram account must have access to each source channel. Keep the bot running and start `/import_storage` in a private chat before forwarding.
 
-The StringSession is an account credential. Enter it only into the local script's hidden prompt. Never send it to the bot, chat, GitHub, or the hosted bot's environment. This importer does not save the StringSession or API hash to its checkpoint.
+You can run the importer on an Android phone in Termux; a laptop is not required. Enter the API ID locally. The API hash, phone number, login code, and any two-step verification password are entered into hidden prompts. They and the temporary session stay in process memory. They are not sent to the bot or saved to Firebase, GitHub, or the checkpoint. Never share an account StringSession in a chat.
 
-On your own computer, clone or download this repository and install the optional dependency:
+In Termux, install Python and Git, then clone the repository and install the optional dependency:
 
-```bash
-python3 -m venv .venv
-.venv/bin/pip install -r requirements-importer.txt
+```sh
+pkg update
+pkg install python git
+git clone https://github.com/mfmoviebot/Mf-series-bot.git
+cd Mf-series-bot
+python -m pip install -r requirements-importer.txt
 ```
 
-On Windows PowerShell, use:
+On Linux or macOS, install the dependency with:
 
-```powershell
-py -m venv .venv
-.\.venv\Scripts\python.exe -m pip install -r requirements-importer.txt
+```sh
+python3 -m pip install -r requirements-importer.txt
 ```
 
-Run a dry scan first. It reads the selected histories but does not forward files or modify the checkpoint:
+Run a dry scan first. Choose the registered channel IDs when prompted. This reads history but does not forward files or change the checkpoint:
 
-```bash
-.venv/bin/python import_archive.py
+```sh
+python import_archive.py --phone-login
 ```
 
-Then choose the registered channel IDs at `/import_storage`, run the importer with explicit execution, and type `IMPORT` at its confirmation prompt:
+After checking the dry-run output, start `/import_storage` in a private chat with the bot and select the same registered channel IDs. Run the importer with execution enabled and type `IMPORT` at its confirmation prompt:
 
-```bash
-.venv/bin/python import_archive.py --execute
+```sh
+python import_archive.py --phone-login --execute
 ```
+
+If you already have a StringSession, omit `--phone-login`; the script will ask for it in a hidden local prompt instead.
 
 The importer reads each channel oldest to newest, waits at least three seconds between files, pauses for Telegram flood-waits, and saves local progress to `telegram_import_checkpoint.json`. Rerun the same command after interruption to resume. At that pace, 200,000 file posts take about seven days, before flood-waits and non-file history are counted. It may forward a file again after an abrupt stop; the bot skips catalogue duplicates using the indexed Telegram file-ID lookup.
 
