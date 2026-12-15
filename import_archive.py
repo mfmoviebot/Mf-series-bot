@@ -17,7 +17,7 @@ from pathlib import Path
 
 try:
     from telethon import TelegramClient
-    from telethon.errors import FloodWaitError, SessionPasswordNeededError
+    from telethon.errors import FloodWaitError
     from telethon.sessions import StringSession
 except ImportError:
     print("Telethon is missing. Install the optional importer dependencies with: pip install -r requirements-importer.txt", file=sys.stderr)
@@ -30,7 +30,6 @@ SAVE_EVERY_MESSAGES = 50
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--execute", action="store_true", help="actually forward files (dry-run is the default)")
-    parser.add_argument("--phone-login", action="store_true", help="sign in locally with phone/code instead of entering an existing StringSession")
     parser.add_argument("--checkpoint", default="telegram_import_checkpoint.json", help="local resume file (default: %(default)s)")
     parser.add_argument("--limit", type=int, default=0, help="stop after this many file messages per channel; 0 means no limit")
     parser.add_argument("--delay", type=float, default=3.0, help="minimum seconds between forwarded files (default: %(default)s)")
@@ -96,16 +95,9 @@ async def run(args: argparse.Namespace) -> None:
     except ValueError:
         raise SystemExit("API ID must be a positive integer.")
     api_hash = getpass.getpass("Telegram API hash (hidden): ").strip()
-    session_string = ""
-    phone = ""
-    if args.phone_login:
-        phone = getpass.getpass("Telegram phone number with country code (hidden): ").strip()
-        if not api_hash or not phone:
-            raise SystemExit("API hash and phone number are required.")
-    else:
-        session_string = getpass.getpass("Telegram account StringSession (hidden; never share it): ").strip()
-        if not api_hash or not session_string:
-            raise SystemExit("API hash and StringSession are required.")
+    session_string = getpass.getpass("Telegram account StringSession (hidden; never share it): ").strip()
+    if not api_hash or not session_string:
+        raise SystemExit("API hash and StringSession are required.")
     destination_name = input("Bot username or chat ID (the bot must already be started): ").strip()
     if not destination_name:
         raise SystemExit("Enter the bot username or chat ID.")
@@ -119,30 +111,19 @@ async def run(args: argparse.Namespace) -> None:
     checkpoint = load_checkpoint(checkpoint_path)
     mode = "FORWARDING" if args.execute else "DRY RUN"
     print(f"Mode: {mode}. Sources: {', '.join(channel_ids)}. Checkpoint: {checkpoint_path}")
-    print("Account credentials and session data remain on this device and are never saved to Firebase or the checkpoint.")
+    print("The StringSession is held only in process memory and is not saved to the checkpoint.")
     if args.execute:
         confirmation = input("This will forward channel posts to the bot account. Type IMPORT to continue: ").strip()
         if confirmation != "IMPORT":
             raise SystemExit("Confirmation did not match; nothing was forwarded.")
 
-    client_session = StringSession() if args.phone_login else StringSession(session_string)
-    client = TelegramClient(client_session, api_id, api_hash)
+    client = TelegramClient(StringSession(session_string), api_id, api_hash)
     # Drop the local reference as soon as the Telethon session has been built.
     session_string = ""
     try:
         await client.connect()
-        if args.phone_login:
-            sent_code = await client.send_code_request(phone)
-            phone_code = getpass.getpass("Telegram verification code (hidden; enter it only here): ").strip()
-            try:
-                await client.sign_in(phone=phone, code=phone_code, phone_code_hash=sent_code.phone_code_hash)
-            except SessionPasswordNeededError:
-                password = getpass.getpass("Telegram two-step verification password (hidden): ").strip()
-                await client.sign_in(password=password)
-                password = ""
-            phone_code = ""
         if not await client.is_user_authorized():
-            raise SystemExit("Telegram account authorization failed. No credential was saved.")
+            raise SystemExit("This StringSession is not authorized. No login code or password will be requested by this utility.")
         # Populate Telethon's entity cache so numeric channel IDs can be resolved.
         await client.get_dialogs()
         destination = await client.get_entity(int(destination_name) if destination_name.lstrip("-").isdigit() else destination_name)
