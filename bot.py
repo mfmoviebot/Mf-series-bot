@@ -31,9 +31,6 @@ SEARCH_SESSION_TTL = 3600
 SEARCH_SESSION_LIMIT = 50
 FREE_DAILY_FILE_LIMIT = 10
 FREE_QUOTA_TIMEZONE = timezone(timedelta(hours=5, minutes=30))
-CATALOG_SCAN_FALLBACK_LIMIT = 3000
-CATALOG_REINDEX_BATCH_SIZE = 250
-MAX_INDEX_PREFIX_BYTES = 600
 DEFAULT_START_MESSAGE = (
     "✨ <b>Welcome to MF Series</b> ✨\n\n"
     "Your series-file concierge is ready. Send a series title and I’ll find matching files for you.\n\n"
@@ -71,8 +68,7 @@ def init_realtime_database():
 
 
 def ref(db, path: str):
-    cleaned = path.strip("/")
-    return firebase_db.reference(cleaned or None, app=db)
+    return firebase_db.reference(path.strip("/"), app=db)
 
 
 def cfg(db, key: str, default: str = "") -> str:
@@ -84,118 +80,6 @@ def cfg(db, key: str, default: str = "") -> str:
 
 def set_cfg(db, key: str, value: str) -> None:
     ref(db, f"config/{key}").set(value)
-
-
-def get_storage_channels(db) -> list[str]:
-    """Return configured archive channel IDs, including the legacy primary setting."""
-    channels = set()
-    saved = ref(db, "storage_channels").get() or {}
-    if isinstance(saved, dict):
-        for key, value in saved.items():
-            if value:
-                channel_id = str(value.get("channel_id", key)) if isinstance(value, dict) else str(key)
-                channels.add(channel_id)
-    legacy_primary = cfg(db, "storage_channel_id").strip()
-    if legacy_primary and legacy_primary.casefold() != "off":
-        channels.add(legacy_primary)
-    primary = legacy_primary if legacy_primary in channels else ""
-    return ([primary] if primary else []) + sorted(channels - ({primary} if primary else set()))
-
-
-def get_primary_storage_channel(db) -> str:
-    legacy_primary = cfg(db, "storage_channel_id").strip()
-    channels = get_storage_channels(db)
-    if legacy_primary in channels:
-        return legacy_primary
-    return channels[0] if channels else ""
-
-
-def normalize_channel_id(raw_value: str) -> str:
-    channel_id = int(str(raw_value).strip())
-    if channel_id >= 0:
-        raise ValueError("Telegram channel IDs must be negative numeric IDs")
-    return str(channel_id)
-
-
-def add_storage_channel_id(db, raw_value: str, make_primary: bool = False) -> str:
-    channel_id = normalize_channel_id(raw_value)
-    ref(db, f"storage_channels/{channel_id}").set({
-        "channel_id": channel_id,
-        "added_at": datetime.now(timezone.utc).isoformat(),
-    })
-    current_primary = cfg(db, "storage_channel_id").strip()
-    if make_primary or not current_primary or current_primary.casefold() == "off":
-        set_cfg(db, "storage_channel_id", channel_id)
-    return channel_id
-
-
-def remove_storage_channel_id(db, raw_value: str) -> bool:
-    channel_id = normalize_channel_id(raw_value)
-    legacy_primary = cfg(db, "storage_channel_id")
-    saved_ref = ref(db, f"storage_channels/{channel_id}")
-    existed = saved_ref.get() is not None or legacy_primary == channel_id
-    saved_ref.delete()
-    if legacy_primary == channel_id:
-        set_cfg(db, "storage_channel_id", "")
-        remaining = get_storage_channels(db)
-        if remaining:
-            set_cfg(db, "storage_channel_id", remaining[0])
-    return existed
-
-
-def clear_storage_channels(db) -> None:
-    ref(db, "storage_channels").delete()
-    set_cfg(db, "storage_channel_id", "")
-
-
-def storage_import_ref(db, user_id: int):
-    return ref(db, f"system/storage_imports/{user_id}")
-
-
-def get_storage_import(db, user_id: int):
-    value = storage_import_ref(db, user_id).get()
-    return value if isinstance(value, dict) and value.get("status") == "active" else None
-
-
-def is_catalog_index_ready(db) -> bool:
-    return bool(ref(db, "system/search_index_state/ready").get())
-
-
-def read_catalog_batch(db, cursor: str = "") -> list[tuple[str, dict]]:
-    query = ref(db, "files").order_by_key()
-    if cursor:
-        query = query.start_at(cursor)
-    data = query.limit_to_first(CATALOG_REINDEX_BATCH_SIZE + 1).get() or {}
-    if not isinstance(data, dict):
-        return []
-    rows = [(str(key), value) for key, value in data.items() if str(key) > cursor and isinstance(value, dict)]
-    return rows[:CATALOG_REINDEX_BATCH_SIZE]
-
-
-def catalogue_index_updates(rows: list[tuple[str, dict]]) -> tuple[dict, int, int]:
-    updates = {}
-    records = 0
-    active_records = 0
-    for item_id, item in rows:
-        records += 1
-        title = str(item.get("title", ""))
-        normalized_title = normalize_search_text(title)
-        is_active = item.get("active", True) is not False
-        active_records += int(is_active)
-        if normalized_title:
-            updates[f"search_titles/{title_index_key(normalized_title, item_id)}"] = {
-                "title": title,
-                "catalogue_id": item_id,
-                "file_id": str(item.get("file_id", "")),
-                "media_type": str(item.get("media_type", "document")),
-                "file_size": int(item.get("file_size", 0) or 0),
-                "active": is_active,
-            }
-        file_id = str(item.get("file_id", ""))
-        if file_id:
-            digest = hashlib.sha256(file_id.encode("utf-8")).hexdigest()
-            updates[f"file_id_lookup/{digest}"] = item_id
-    return updates, records, active_records
 
 
 def force_join_required(db) -> bool:
@@ -331,58 +215,17 @@ def normalize_search_text(value: str) -> str:
     return "".join(character for character in str(value).casefold() if character.isalnum())
 
 
-def index_title_prefix(normalized_title: str) -> str:
-    encoded = normalized_title.encode("utf-8")[:MAX_INDEX_PREFIX_BYTES]
-    while encoded:
-        try:
-            return encoded.decode("utf-8")
-        except UnicodeDecodeError:
-            encoded = encoded[:-1]
-    return ""
-
-
-def title_index_key(normalized_title: str, item_id: str) -> str:
-    return f"{index_title_prefix(normalized_title)}_{item_id}"
-
-
 def query_catalog(db, query: str):
+    # Realtime Database has no substring search; scan a bounded catalogue.
+    data = ref(db, "files").get() or {}
     needle = normalize_search_text(query)
-    if not needle:
-        return []
-    index_needle = index_title_prefix(needle)
     found = []
-    if is_catalog_index_ready(db):
-        matches = (
-            ref(db, "search_titles")
-            .order_by_key()
-            .start_at(index_needle)
-            .end_at(index_needle + "\uf8ff")
-            .limit_to_first(SEARCH_MAX_RESULTS)
-            .get()
-            or {}
-        )
-        if isinstance(matches, dict):
-            for title_key, item in matches.items():
-                if isinstance(item, dict) and str(title_key).startswith(index_needle) and item.get("active", True):
-                    row = dict(item)
-                    row["id"] = str(item.get("catalogue_id", ""))
-                    found.append(row)
-    else:
-        # Keep the current search working during the one-time index build, but
-        # bound the Firebase read so a large catalogue is never fetched whole.
-        data = (
-            ref(db, "files")
-            .order_by_key()
-            .limit_to_first(CATALOG_SCAN_FALLBACK_LIMIT)
-            .get()
-            or {}
-        )
-        if isinstance(data, dict):
-            for item_id, item in data.items():
-                if isinstance(item, dict) and item.get("active", True) and needle in normalize_search_text(item.get("title", "")):
-                    item = dict(item)
-                    item["id"] = item_id
-                    found.append(item)
+    if isinstance(data, dict):
+        for item_id, item in list(data.items())[:3000]:
+            if isinstance(item, dict) and item.get("active", True) and needle in normalize_search_text(item.get("title", "")):
+                item = dict(item)
+                item["id"] = item_id
+                found.append(item)
     found.sort(key=lambda item: item.get("title", "").casefold())
     return found[:SEARCH_MAX_RESULTS]
 
@@ -394,7 +237,7 @@ def get_file(db, item_id: str):
 
 def save_file(db, title: str, media_type: str, file_id: str, added_by: int, file_size: int = 0) -> str:
     item_ref = ref(db, "files").push()
-    item = {
+    item_ref.set({
         "title": title,
         "media_type": media_type,
         "file_id": file_id,
@@ -402,45 +245,14 @@ def save_file(db, title: str, media_type: str, file_id: str, added_by: int, file
         "added_by": added_by,
         "created_at": datetime.now(timezone.utc).isoformat(),
         "active": True,
-    }
-    item_id = item_ref.key
-    normalized_title = normalize_search_text(title)
-    updates = {
-        f"files/{item_id}": item,
-        f"file_id_lookup/{hashlib.sha256(file_id.encode('utf-8')).hexdigest()}": item_id,
-    }
-    if normalized_title:
-        updates[f"search_titles/{title_index_key(normalized_title, item_id)}"] = {
-            "title": title,
-            "catalogue_id": item_id,
-            "file_id": file_id,
-            "media_type": media_type,
-            "file_size": int(file_size or 0),
-            "active": True,
-        }
-    ref(db, "").update(updates)
+    })
     increment_counter(db, "total_file_receives")
-    increment_counter(db, "total_file_records")
-    increment_counter(db, "active_file_count")
-    return item_id
+    return item_ref.key
 
 
 def file_id_exists(db, file_id: str) -> bool:
     """Avoid cataloguing the same Telegram file twice when it is forwarded again."""
-    digest = hashlib.sha256(file_id.encode("utf-8")).hexdigest()
-    if ref(db, f"file_id_lookup/{digest}").get() is not None:
-        return True
-    if is_catalog_index_ready(db):
-        return False
-    # The lookup is being built in batches. Keep the temporary fallback bounded
-    # rather than downloading the entire catalogue on every incoming file.
-    data = (
-        ref(db, "files")
-        .order_by_key()
-        .limit_to_first(CATALOG_SCAN_FALLBACK_LIMIT)
-        .get()
-        or {}
-    )
+    data = ref(db, "files").get() or {}
     if not isinstance(data, dict):
         return False
     return any(isinstance(item, dict) and item.get("file_id") == file_id for item in data.values())
@@ -484,12 +296,7 @@ async def search_button_label(context: ContextTypes.DEFAULT_TYPE, db, row: dict)
             remote_file = await context.bot.get_file(row["file_id"])
             size = int(remote_file.file_size or 0)
             if size and row.get("id"):
-                item_id = row["id"]
-                normalized_title = normalize_search_text(row.get("title", ""))
-                updates = {f"files/{item_id}/file_size": size}
-                if normalized_title:
-                    updates[f"search_titles/{title_index_key(normalized_title, item_id)}/file_size"] = size
-                await asyncio.to_thread(ref(db, "").update, updates)
+                await asyncio.to_thread(ref(db, f"files/{row['id']}").update, {"file_size": size})
         except TelegramError:
             LOG.info("Could not retrieve size for catalogue item %s", row.get("id"))
     title = str(row.get("title", "File")).replace("\n", " ").strip()
@@ -497,36 +304,13 @@ async def search_button_label(context: ContextTypes.DEFAULT_TYPE, db, row: dict)
 
 
 def list_files(db, keyword: str = ""):
+    data = ref(db, "files").get() or {}
     rows = []
-    needle = normalize_search_text(keyword)
-    if needle and is_catalog_index_ready(db):
-        index_needle = index_title_prefix(needle)
-        data = (
-            ref(db, "search_titles")
-            .order_by_key()
-            .start_at(index_needle)
-            .end_at(index_needle + "\uf8ff")
-            .limit_to_first(50)
-            .get()
-            or {}
-        )
-        if isinstance(data, dict):
-            for item in data.values():
-                if isinstance(item, dict) and item.get("active", True):
-                    rows.append((str(item.get("catalogue_id", "")), item))
-    else:
-        data = (
-            ref(db, "files")
-            .order_by_key()
-            .limit_to_first(CATALOG_SCAN_FALLBACK_LIMIT)
-            .get()
-            or {}
-        )
-        raw_needle = keyword.casefold()
-        if isinstance(data, dict):
-            for item_id, item in data.items():
-                if isinstance(item, dict) and item.get("active", True) and (not raw_needle or raw_needle in str(item.get("title", "")).casefold()):
-                    rows.append((item_id, item))
+    needle = keyword.casefold()
+    if isinstance(data, dict):
+        for item_id, item in list(data.items())[:3000]:
+            if isinstance(item, dict) and item.get("active", True) and (not needle or needle in str(item.get("title", "")).casefold()):
+                rows.append((item_id, item))
     rows.sort(key=lambda pair: pair[1].get("title", "").casefold())
     return rows[:50]
 
@@ -603,18 +387,21 @@ def record_delivery(db) -> None:
 
 
 def get_status_metrics(db):
+    files = ref(db, "files").get() or {}
     users = ref(db, "users").get() or {}
     stats = ref(db, "stats").get() or {}
+    if not isinstance(files, dict): files = {}
     if not isinstance(users, dict): users = {}
     if not isinstance(stats, dict): stats = {}
+    active_files = sum(1 for item in files.values() if isinstance(item, dict) and item.get("active", True))
     tops = stats.get("top_searches", {})
     top_rows = list(tops.values()) if isinstance(tops, dict) else []
     top_rows = [row for row in top_rows if isinstance(row, dict)]
     top_rows.sort(key=lambda row: int(row.get("count", 0)), reverse=True)
     return {
         "users": len(users),
-        "files": int(stats.get("total_file_records", 0) or 0),
-        "active_files": int(stats.get("active_file_count", 0) or 0),
+        "files": len(files),
+        "active_files": active_files,
         "searches": int(stats.get("total_searches", 0)),
         "receives": int(stats.get("total_file_receives", 0)),
         "deliveries": int(stats.get("total_deliveries", 0)),
@@ -638,15 +425,9 @@ def get_admin_ids(db):
 
 def deactivate_file(db, item_id: str) -> bool:
     item_ref = ref(db, f"files/{item_id}")
-    item = item_ref.get()
-    if not item or item.get("active", True) is False:
+    if not item_ref.get():
         return False
-    updates = {f"files/{item_id}/active": False}
-    normalized_title = normalize_search_text(item.get("title", ""))
-    if normalized_title:
-        updates[f"search_titles/{title_index_key(normalized_title, item_id)}/active"] = False
-    ref(db, "").update(updates)
-    ref(db, "stats/active_file_count").transaction(lambda value: max(0, int(value or 0) - 1))
+    item_ref.update({"active": False})
     return True
 
 
@@ -734,16 +515,13 @@ def admin_help() -> str:
         "/claim &lt;one-time code&gt; — first-admin setup (code is in Render logs)\n"
         "/add &lt;series title&gt; — then send/forward a file\n"
         "/cancel — cancel pending add\n"
-        "/import_storage — select registered archive channel(s) for local history import\n"
+        "/import_storage — backfill files forwarded from the archive channel\n"
         "/finish_import — finish an archive backfill session\n"
-        "/reindex_catalog /catalog_index — build or check the scalable search index\n"
         "/list [keyword] — list active catalogue files\n"
         "/delete &lt;document ID&gt; — remove a file from search\n"
         "/set_join &lt;channel ID&gt; [join URL] — set the required channel\n"
         "/forcejoin on|off|set &lt;channel ID&gt; [join URL] — toggle/configure join gate\n"
-        "/set_storage &lt;channel ID or off&gt; — set primary archive channel; off clears all\n"
-        "/storage_add &lt;channel ID&gt; /storage_remove &lt;channel ID&gt;\n"
-        "/storage_channels — list configured archive channels\n"
+        "/set_storage or /dbchannel &lt;channel ID or off&gt; — file archive channel\n"
         "/set_start &lt;welcome text|default&gt; — edit the /start welcome message\n"
         "/set_movie_button &lt;@username or Telegram link or off&gt; — edit the green Movie Bot button\n"
         "/broadcast &lt;message&gt; — send to users who started the bot\n"
@@ -861,8 +639,6 @@ async def handle_premium_input(update: Update, context: ContextTypes.DEFAULT_TYP
 
 
 async def search(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if await handle_storage_import_setup(update, context):
-        return
     if await handle_premium_input(update, context):
         return
     await asyncio.to_thread(register_user, context.application.bot_data["db"], update.effective_user, update.effective_chat)
@@ -1231,96 +1007,30 @@ async def import_storage_command(update: Update, context: ContextTypes.DEFAULT_T
     if not update.effective_chat or update.effective_chat.type != "private":
         await reply_with_cleanup(update.message, context, "For privacy, start /import_storage in a private chat with the bot.")
         return
-    user = update.effective_user
-    saved_flow = await asyncio.to_thread(get_storage_import, context.application.bot_data["db"], user.id) if user else None
-    if saved_flow:
-        context.user_data["storage_import_flow"] = saved_flow
-        await reply_with_cleanup(update.message, context, "An archive import is already active and saved in Firebase. Continue the local importer or use /finish_import or /cancel.")
-        return
-    if context.user_data.get("storage_import_flow") or context.user_data.get("storage_import_setup"):
+    if context.user_data.get("storage_import_flow"):
         await reply_with_cleanup(update.message, context, "An archive import is already in progress. Use /finish_import to close it or /cancel to stop it.")
         return
     if context.user_data.get("pending_add_title"):
         await reply_with_cleanup(update.message, context, "Finish or cancel the current /add operation before starting an archive import.")
         return
     db = context.application.bot_data["db"]
-    if not await asyncio.to_thread(is_catalog_index_ready, db):
-        await reply_with_cleanup(update.message, context, "Build the searchable catalogue index first with /reindex_catalog. Check progress using /catalog_index. Bulk import is disabled until the index is ready.")
-        return
-    channels = await asyncio.to_thread(get_storage_channels, db)
-    if not channels:
-        await reply_with_cleanup(update.message, context, "No archive source is registered. Add one first with /storage_add <channel ID>.")
-        return
-    if context.args:
-        raw_ids = " ".join(context.args).replace(",", " ").split()
-        await begin_storage_import(update.message, context, raw_ids)
-        return
-    context.user_data["storage_import_setup"] = {"started_at": time.time()}
-    await reply_with_cleanup(update.message, context,
-        f"Which registered archive channel(s) should the local history importer read? Send one or more of the {len(channels)} registered channel IDs, separated by spaces or commas. Use /storage_channels to list them.\n\n"
-        "After the bot confirms the selection, run the local Telethon importer on your own computer. The StringSession is entered there only; never send it to this bot.",
-        parse_mode=ParseMode.HTML,
-    )
-
-
-async def begin_storage_import(message, context: ContextTypes.DEFAULT_TYPE, raw_ids: list[str]) -> bool:
-    db = context.application.bot_data["db"]
-    registered = set(await asyncio.to_thread(get_storage_channels, db))
+    storage_channel = await asyncio.to_thread(cfg, db, "storage_channel_id")
     try:
-        selected = list(dict.fromkeys(normalize_channel_id(value) for value in raw_ids))
-    except ValueError:
-        await reply_with_cleanup(message, context, "Channel IDs must be negative numeric Telegram IDs, such as -1001234567890.")
-        return False
-    if not selected:
-        await reply_with_cleanup(message, context, "Send at least one registered channel ID.")
-        return False
-    unknown = [channel_id for channel_id in selected if channel_id not in registered]
-    if unknown:
-        await reply_with_cleanup(message, context, "These channels are not registered: " + ", ".join(unknown) + ". Add them with /storage_add first.")
-        return False
-    now = time.time()
-    user = message.from_user
-    if not user:
-        await reply_with_cleanup(message, context, "Could not identify the admin starting this import.")
-        return False
-    context.user_data.pop("storage_import_setup", None)
-    flow = {
-        "started_at": now,
-        "last_activity": now,
-        "user_id": user.id,
-        "channel_ids": selected,
+        channel_id = int(storage_channel)
+        if channel_id >= 0:
+            raise ValueError("A Telegram channel ID is negative")
+    except (TypeError, ValueError):
+        await reply_with_cleanup(update.message, context, "Set the archive channel using its numeric Telegram channel ID first: /set_storage <channel ID>.")
+        return
+    context.user_data["storage_import_flow"] = {
+        "started_at": time.time(),
         "imported": 0,
         "skipped": 0,
-        "status": "active",
     }
-    await asyncio.to_thread(storage_import_ref(db, user.id).set, flow)
-    context.user_data["storage_import_flow"] = flow
-    selected_text = ", ".join(selected)
-    await reply_with_cleanup(message, context,
-        f"Archive import is ready for: {html.escape(selected_text)}. Start the local importer and forward history to this private chat. The bot saves the session in Firebase so it can resume after a restart. It stays active until /finish_import or /cancel.",
-        parse_mode=ParseMode.HTML,
+    await reply_with_cleanup(
+        update.message, context,
+        "Archive import is ready. Telegram bots can’t read older channel history on demand, so forward the existing file posts from your archive channel to this private chat. I’ll add matching files to the catalogue and skip duplicates. When finished, use /finish_import; use /cancel to stop. The session expires after 2 hours.",
     )
-    return True
-
-
-async def handle_storage_import_setup(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool:
-    pending = (context.user_data or {}).get("storage_import_setup")
-    if not pending:
-        return False
-    message = update.effective_message
-    user = update.effective_user
-    if not message or not user or not await asyncio.to_thread(is_admin, context.application.bot_data["db"], user.id):
-        context.user_data.pop("storage_import_setup", None)
-        return True
-    if message.chat.type != "private":
-        await reply_with_cleanup(message, context, "For privacy, choose archive channels in a private chat with the bot.")
-        return True
-    raw_ids = (message.text or "").replace(",", " ").split()
-    if not raw_ids:
-        await reply_with_cleanup(message, context, "Send one or more negative numeric registered channel IDs, or use /cancel.")
-        return True
-    await begin_storage_import(message, context, raw_ids)
-    return True
 
 
 async def finish_import_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1330,13 +1040,6 @@ async def finish_import_command(update: Update, context: ContextTypes.DEFAULT_TY
         await reply_with_cleanup(update.message, context, "For privacy, use /finish_import in a private chat with the bot.")
         return
     flow = context.user_data.pop("storage_import_flow", None)
-    user = update.effective_user
-    if user:
-        saved_flow = await asyncio.to_thread(get_storage_import, context.application.bot_data["db"], user.id)
-        if saved_flow:
-            flow = saved_flow
-            await asyncio.to_thread(storage_import_ref(context.application.bot_data["db"], user.id).delete)
-    context.user_data.pop("storage_import_setup", None)
     if not flow:
         await reply_with_cleanup(update.message, context, "There is no archive import in progress.")
         return
@@ -1356,19 +1059,10 @@ async def cancel_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         if context.user_data.pop(key, None) is not None:
             cancelled.append("Premium update cancelled; no account changes were made.")
     import_flow = context.user_data.pop("storage_import_flow", None)
-    import_setup = context.user_data.pop("storage_import_setup", None)
-    user = update.effective_user
-    if user:
-        saved_flow = await asyncio.to_thread(get_storage_import, context.application.bot_data["db"], user.id)
-        if saved_flow:
-            import_flow = saved_flow
-            await asyncio.to_thread(storage_import_ref(context.application.bot_data["db"], user.id).delete)
     if import_flow is not None:
         cancelled.append(
             f"Archive import stopped: {import_flow.get('imported', 0)} files added, {import_flow.get('skipped', 0)} duplicates or unrelated items skipped."
         )
-    if import_setup is not None:
-        cancelled.append("Archive channel selection cancelled.")
     if not cancelled:
         cancelled.append("There is no pending admin operation to cancel.")
     await reply_with_cleanup(update.message, context, "\n".join(cancelled))
@@ -1531,35 +1225,23 @@ async def receive_file(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     if not file_id:
         return
 
-    storage_channels = await asyncio.to_thread(get_storage_channels, db)
-    primary_storage_channel = storage_channels[0] if storage_channels else ""
+    storage_channel = cfg(db, "storage_channel_id")
     import_flow = (context.user_data or {}).get("storage_import_flow")
-    if message.chat.type == "private" and update.effective_user:
-        saved_flow = await asyncio.to_thread(get_storage_import, db, update.effective_user.id)
-        if saved_flow:
-            import_flow = saved_flow
-            context.user_data["storage_import_flow"] = saved_flow
-        elif import_flow:
-            context.user_data.pop("storage_import_flow", None)
-            import_flow = None
     if import_flow and message.chat.type == "private":
         user = update.effective_user
+        if time.time() - float(import_flow.get("started_at", 0)) > 7200:
+            context.user_data.pop("storage_import_flow", None)
+            await reply_with_cleanup(message, context, "The archive import session expired. Start again with /import_storage if you still have files to import.")
+            return
         if not user or not await asyncio.to_thread(is_admin, db, user.id):
             context.user_data.pop("storage_import_flow", None)
             return
-        source_channel = forwarded_channel_id(message)
-        if not source_channel or source_channel not in import_flow.get("channel_ids", []):
+        if not storage_channel or forwarded_channel_id(message) != storage_channel:
             import_flow["skipped"] = int(import_flow.get("skipped", 0)) + 1
-            await reply_with_cleanup(message, context, "Please forward a file from one of the selected archive channels while the import session is active. This item was not added.")
+            await reply_with_cleanup(message, context, "Please forward files from the configured archive channel while the import session is active. This item was not added.")
             return
-        import_flow["last_activity"] = time.time()
-        import_ref = storage_import_ref(db, user.id)
         if await asyncio.to_thread(file_id_exists, db, file_id):
             import_flow["skipped"] = int(import_flow.get("skipped", 0)) + 1
-            await asyncio.to_thread(import_ref.update, {
-                "skipped": import_flow["skipped"],
-                "last_activity": import_flow["last_activity"],
-            })
         else:
             title = (message.caption or "").strip()
             if not title and file_name:
@@ -1568,10 +1250,6 @@ async def receive_file(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
                 title = "Untitled file"
             doc_id = await asyncio.to_thread(save_file, db, title, media_type, file_id, user.id, file_size or 0)
             import_flow["imported"] = int(import_flow.get("imported", 0)) + 1
-            await asyncio.to_thread(import_ref.update, {
-                "imported": import_flow["imported"],
-                "last_activity": import_flow["last_activity"],
-            })
             LOG.info("Imported forwarded archive item %s as catalogue record %s", file_id, doc_id)
         handled = int(import_flow.get("imported", 0)) + int(import_flow.get("skipped", 0))
         if handled % 10 == 0:
@@ -1581,7 +1259,7 @@ async def receive_file(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
             )
         return
 
-    if str(message.chat_id) in storage_channels:
+    if storage_channel and str(message.chat_id) == storage_channel:
         # The bot must be an administrator in the archive channel to receive
         # channel_post updates. Ignore the bot's own /add copy messages.
         if message.from_user and message.from_user.is_bot:
@@ -1589,7 +1267,7 @@ async def receive_file(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         if file_id in context.application.bot_data.setdefault("archive_copy_ids", set()):
             return
         if await asyncio.to_thread(file_id_exists, db, file_id):
-            LOG.info("Skipped duplicate archive file post in %s", message.chat_id)
+            LOG.info("Skipped duplicate archive file post in %s", storage_channel)
             return
         title = (message.caption or "").strip()
         if not title and file_name:
@@ -1598,21 +1276,21 @@ async def receive_file(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
             title = "Untitled file"
         added_by = message.from_user.id if message.from_user else 0
         doc_id = await asyncio.to_thread(save_file, db, title, media_type, file_id, added_by, file_size or 0)
-        LOG.info("Catalogued file posted in archive channel %s as %s", message.chat_id, doc_id)
+        LOG.info("Catalogued file forwarded to archive channel %s as %s", storage_channel, doc_id)
         return
 
     title = (context.user_data or {}).get("pending_add_title")
     user = update.effective_user
     if not title or not user or not await asyncio.to_thread(is_admin, db, user.id):
         return
-    if primary_storage_channel:
+    if storage_channel:
         context.application.bot_data.setdefault("archive_copy_ids", set()).add(file_id)
         try:
             await context.bot.copy_message(
-                chat_id=primary_storage_channel, from_chat_id=message.chat_id, message_id=message.message_id
+                chat_id=storage_channel, from_chat_id=message.chat_id, message_id=message.message_id
             )
         except TelegramError:
-            LOG.exception("Could not archive uploaded file to storage channel %s", primary_storage_channel)
+            LOG.exception("Could not archive uploaded file to storage channel %s", storage_channel)
             await reply_with_cleanup(message, context, "Could not copy the file to the configured storage channel; catalogue unchanged.")
             return
     doc_id = await asyncio.to_thread(save_file, db, title, media_type, file_id, user.id, file_size or 0)
@@ -1651,81 +1329,12 @@ async def set_storage_command(update: Update, context: ContextTypes.DEFAULT_TYPE
     if len(context.args) != 1:
         await reply_with_cleanup(update.message, context, "Usage: /set_storage <channel ID or off>")
         return
-    db = context.application.bot_data["db"]
-    if context.args[0].lower() == "off":
-        await asyncio.to_thread(clear_storage_channels, db)
-        await reply_with_cleanup(update.message, context, "All archive channels have been removed from the registry.")
-        return
-    try:
-        channel_id = await asyncio.to_thread(add_storage_channel_id, db, context.args[0], True)
-    except ValueError:
-        await reply_with_cleanup(update.message, context, "Use a negative numeric Telegram channel ID, such as -1001234567890, or /set_storage off.")
-        return
+    value = "" if context.args[0].lower() == "off" else context.args[0]
+    await asyncio.to_thread(set_cfg, context.application.bot_data["db"], "storage_channel_id", value)
     await reply_with_cleanup(update.message, context,
-        f"Primary archive channel set to <code>{html.escape(channel_id)}</code>. Existing archive channels remain registered. Make the bot an administrator in each channel to auto-catalogue new posts.",
-        parse_mode=ParseMode.HTML,
+        "Storage channel disabled." if not value else
+        "Storage channel saved. Make the bot an administrator there so it can read channel posts and catalogue forwarded files."
     )
-
-
-async def storage_add_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not await require_admin(update, context):
-        return
-    if len(context.args) != 1:
-        await reply_with_cleanup(update.message, context, "Usage: /storage_add <negative numeric channel ID>")
-        return
-    db = context.application.bot_data["db"]
-    try:
-        channel_id = await asyncio.to_thread(add_storage_channel_id, db, context.args[0])
-    except ValueError:
-        await reply_with_cleanup(update.message, context, "Use a negative numeric Telegram channel ID, for example -1001234567890.")
-        return
-    await reply_with_cleanup(update.message, context, f"Archive channel <code>{html.escape(channel_id)}</code> added. The bot must be an administrator there to watch new posts.", parse_mode=ParseMode.HTML)
-
-
-async def storage_remove_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not await require_admin(update, context):
-        return
-    if len(context.args) != 1:
-        await reply_with_cleanup(update.message, context, "Usage: /storage_remove <negative numeric channel ID>")
-        return
-    db = context.application.bot_data["db"]
-    try:
-        channel_id = normalize_channel_id(context.args[0])
-    except ValueError:
-        await reply_with_cleanup(update.message, context, "Use a negative numeric Telegram channel ID.")
-        return
-    removed = await asyncio.to_thread(remove_storage_channel_id, db, channel_id)
-    await reply_with_cleanup(update.message, context,
-        f"Archive channel <code>{html.escape(channel_id)}</code> removed." if removed else
-        f"Archive channel <code>{html.escape(channel_id)}</code> was not in the registry.",
-        parse_mode=ParseMode.HTML,
-    )
-
-
-async def storage_channels_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not await require_admin(update, context):
-        return
-    db = context.application.bot_data["db"]
-    channels = await asyncio.to_thread(get_storage_channels, db)
-    primary = await asyncio.to_thread(get_primary_storage_channel, db)
-    if not channels:
-        await reply_with_cleanup(update.message, context, "No archive channels are configured. Use /set_storage or /storage_add.")
-        return
-    chunks = []
-    current = []
-    length = len("<b>Archive channels</b>\n")
-    for channel_id in channels:
-        line = f"{'Primary · ' if channel_id == primary else ''}<code>{html.escape(channel_id)}</code>"
-        if current and length + len(line) + 1 > 3500:
-            chunks.append("<b>Archive channels</b>\n" + "\n".join(current))
-            current = []
-            length = len("<b>Archive channels</b>\n")
-        current.append(line)
-        length += len(line) + 1
-    if current:
-        chunks.append("<b>Archive channels</b>\n" + "\n".join(current))
-    for chunk in chunks:
-        await reply_with_cleanup(update.message, context, chunk, parse_mode=ParseMode.HTML)
 
 
 async def set_start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1832,8 +1441,7 @@ async def status_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     try:
         force_enabled = await asyncio.to_thread(force_join_required, db)
         channel = await asyncio.to_thread(cfg, db, "force_join_channel_id", "not set")
-        storage_channels = await asyncio.to_thread(get_storage_channels, db)
-        index_state = await asyncio.to_thread(lambda: ref(db, "system/search_index_state").get() or {})
+        storage = await asyncio.to_thread(cfg, db, "storage_channel_id", "not set")
         metrics = await asyncio.to_thread(get_status_metrics, db)
         top = metrics["top_searches"]
         top_text = "\n".join(
@@ -1850,8 +1458,7 @@ async def status_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             f"Files delivered: {metrics['deliveries']}\n"
             f"/start commands: {metrics['starts']}\n"
             f"Force join: {'ON' if force_enabled else 'OFF'} ({html.escape(channel or 'not set')})\n"
-            f"Archive channels: {len(storage_channels)} (primary: {html.escape(storage_channels[0] if storage_channels else 'not set')})\n"
-            f"Catalogue index: {'ready' if isinstance(index_state, dict) and index_state.get('ready') else 'building' if isinstance(index_state, dict) and index_state.get('running') else 'not ready'}\n"
+            f"Database/archive channel: {html.escape(storage or 'not set')}\n"
             f"<b>Top 5 searches</b>\n{top_text}"
         )
     except Exception:
@@ -1864,126 +1471,14 @@ async def config_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     if not await require_admin(update, context):
         return
     db = context.application.bot_data["db"]
-    storage_channels = await asyncio.to_thread(get_storage_channels, db)
+    storage = await asyncio.to_thread(cfg, db, "storage_channel_id", "not set")
     join = await asyncio.to_thread(cfg, db, "force_join_channel_id", "not set")
     url = await asyncio.to_thread(cfg, db, "force_join_url", "not set")
     await reply_with_cleanup(update.message, context,
-        f"Primary archive channel: <code>{html.escape(storage_channels[0] if storage_channels else 'not set')}</code>\n"
-        f"Registered archive channels: {len(storage_channels)}\n"
+        f"Storage channel ID: <code>{html.escape(storage or 'not set')}</code>\n"
         f"Force-join channel ID: <code>{html.escape(join or 'not set')}</code>\n"
         f"Force-join URL: {html.escape(url or 'not set')}", parse_mode=ParseMode.HTML,
     )
-
-
-async def rebuild_catalog_index(app: Application, notify_chat_id: int) -> None:
-    db = app.bot_data["db"]
-    state_ref = ref(db, "system/search_index_state")
-    try:
-        state = await asyncio.to_thread(state_ref.get) or {}
-        if not isinstance(state, dict):
-            state = {}
-        if state.get("ready"):
-            await app.bot.send_message(chat_id=notify_chat_id, text="The catalogue search index is already ready.")
-            return
-        cursor = str(state.get("cursor", ""))
-        files_indexed = int(state.get("files_indexed", 0) or 0)
-        active_indexed = int(state.get("active_indexed", 0) or 0)
-        await asyncio.to_thread(state_ref.update, {
-            "ready": False,
-            "running": True,
-            "last_error": "",
-            "updated_at": datetime.now(timezone.utc).isoformat(),
-        })
-        while True:
-            rows = await asyncio.to_thread(read_catalog_batch, db, cursor)
-            if not rows:
-                break
-            updates, record_count, active_count = catalogue_index_updates(rows)
-            if updates:
-                await asyncio.to_thread(ref(db, "").update, updates)
-            cursor = rows[-1][0]
-            files_indexed += record_count
-            active_indexed += active_count
-            await asyncio.to_thread(state_ref.update, {
-                "cursor": cursor,
-                "files_indexed": files_indexed,
-                "active_indexed": active_indexed,
-                "ready": False,
-                "running": True,
-                "updated_at": datetime.now(timezone.utc).isoformat(),
-            })
-            if files_indexed and files_indexed % 25000 == 0:
-                await app.bot.send_message(chat_id=notify_chat_id, text=f"Catalogue index progress: {files_indexed:,} files indexed.")
-        await asyncio.to_thread(ref(db, "stats").update, {
-            "total_file_records": files_indexed,
-            "active_file_count": active_indexed,
-        })
-        await asyncio.to_thread(state_ref.update, {
-            "ready": True,
-            "running": False,
-            "cursor": "",
-            "files_indexed": files_indexed,
-            "active_indexed": active_indexed,
-            "updated_at": datetime.now(timezone.utc).isoformat(),
-        })
-        await app.bot.send_message(
-            chat_id=notify_chat_id,
-            text=f"Catalogue index is ready: {files_indexed:,} records indexed, {active_indexed:,} active.",
-        )
-    except Exception as exc:
-        LOG.exception("Catalogue search index rebuild failed")
-        try:
-            await asyncio.to_thread(state_ref.update, {
-                "ready": False,
-                "running": False,
-                "last_error": str(exc)[:500],
-                "updated_at": datetime.now(timezone.utc).isoformat(),
-            })
-            await app.bot.send_message(
-                chat_id=notify_chat_id,
-                text="Catalogue indexing paused after an error. Progress is saved; run /reindex_catalog to resume.",
-            )
-        except Exception:
-            LOG.exception("Could not report catalogue index failure")
-
-
-async def reindex_catalog_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not await require_admin(update, context):
-        return
-    if not update.effective_chat or update.effective_chat.type != "private":
-        await reply_with_cleanup(update.message, context, "For privacy, run /reindex_catalog in a private chat.")
-        return
-    db = context.application.bot_data["db"]
-    state = await asyncio.to_thread(lambda: ref(db, "system/search_index_state").get() or {})
-    if isinstance(state, dict) and state.get("ready"):
-        await reply_with_cleanup(update.message, context, f"Catalogue search is indexed for {int(state.get('files_indexed', 0) or 0):,} files.")
-        return
-    task = context.application.bot_data.get("catalog_reindex_task")
-    if task and not task.done():
-        await reply_with_cleanup(update.message, context, "Catalogue indexing is already running; progress is saved automatically.")
-        return
-    await reply_with_cleanup(update.message, context, "Starting/resuming the catalogue index build. Search remains available while indexing runs.")
-    context.application.bot_data["catalog_reindex_task"] = context.application.create_task(
-        rebuild_catalog_index(context.application, update.effective_chat.id),
-        name="rebuild-realtime-database-catalogue-index",
-    )
-
-
-async def catalog_index_status_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not await require_admin(update, context):
-        return
-    state = await asyncio.to_thread(lambda: ref(context.application.bot_data["db"], "system/search_index_state").get() or {})
-    if not isinstance(state, dict):
-        state = {}
-    if state.get("ready"):
-        text = f"Catalogue search index: ready ({int(state.get('files_indexed', 0) or 0):,} records)."
-    elif state.get("running"):
-        text = f"Catalogue search index: building ({int(state.get('files_indexed', 0) or 0):,} records processed)."
-    elif state.get("last_error"):
-        text = f"Catalogue search index: paused after an error. Run /reindex_catalog to resume."
-    else:
-        text = "Catalogue search index: not built. Run /reindex_catalog before bulk import."
-    await reply_with_cleanup(update.message, context, text)
 
 
 async def admin_add_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -2131,16 +1626,11 @@ async def post_init(app: Application) -> None:
             BotCommand("add", "Add a file to the catalogue"),
             BotCommand("import_storage", "Import old archive files (admin)"),
             BotCommand("finish_import", "Finish archive import (admin)"),
-            BotCommand("reindex_catalog", "Build/resume the catalogue index (admin)"),
-            BotCommand("catalog_index", "Check catalogue index progress (admin)"),
             BotCommand("cancel", "Cancel a pending admin operation"),
             BotCommand("list", "List catalogue files"),
             BotCommand("delete", "Remove a catalogue file"),
             BotCommand("set_storage", "Set the archive channel"),
             BotCommand("dbchannel", "Set the archive channel"),
-            BotCommand("storage_add", "Register another archive channel"),
-            BotCommand("storage_remove", "Unregister an archive channel"),
-            BotCommand("storage_channels", "List registered archive channels"),
             BotCommand("set_start", "Set the welcome message"),
             BotCommand("set_movie_button", "Set the Movie Bot link"),
             BotCommand("set_join", "Configure required channel join"),
@@ -2215,8 +1705,6 @@ def main() -> None:
     app.add_handler(CommandHandler("add", add_command))
     app.add_handler(CommandHandler("import_storage", import_storage_command))
     app.add_handler(CommandHandler("finish_import", finish_import_command))
-    app.add_handler(CommandHandler("reindex_catalog", reindex_catalog_command))
-    app.add_handler(CommandHandler("catalog_index", catalog_index_status_command))
     app.add_handler(CommandHandler("cancel", cancel_command))
     app.add_handler(CommandHandler("get_premium", get_premium_command))
     app.add_handler(CommandHandler("set_premium_price", set_premium_price_command))
@@ -2230,9 +1718,6 @@ def main() -> None:
     app.add_handler(CommandHandler("delete", delete_command))
     app.add_handler(CommandHandler("set_storage", set_storage_command))
     app.add_handler(CommandHandler("dbchannel", set_storage_command))
-    app.add_handler(CommandHandler("storage_add", storage_add_command))
-    app.add_handler(CommandHandler("storage_remove", storage_remove_command))
-    app.add_handler(CommandHandler("storage_channels", storage_channels_command))
     app.add_handler(CommandHandler("set_start", set_start_command))
     app.add_handler(CommandHandler("set_movie_button", set_movie_button_command))
     app.add_handler(CommandHandler("set_join", set_join_command))

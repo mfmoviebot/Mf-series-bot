@@ -1,2 +1,0 @@
-# Optional dependency for import_archive.py. Not required by the hosted bot.
-Telethon>=1.36,<2.0

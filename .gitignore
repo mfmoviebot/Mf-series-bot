@@ -4,5 +4,3 @@ __pycache__/
 .env
 .env.*
 !.env.example
-telegram_import_checkpoint.json
-telegram_import_checkpoint.json.tmp
