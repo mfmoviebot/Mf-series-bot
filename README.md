@@ -1,47 +1,88 @@
 # MF SERIES BOT
 
-Python Telegram catalogue bot using Firebase Realtime Database. It supports title search with ten results per page, inline file choices, force-join verification, user broadcasts, 15-minute auto-deletion of bot messages/files, and a Render health endpoint.
+Python Telegram catalogue bot using Firebase Realtime Database. It supports searchable file listings, inline delivery, force-join verification, Premium controls, user broadcasts, timed message deletion, multi-channel archives, and a resumable local history importer.
 
-Only share media you own or are authorized to distribute.
+Only catalogue media that you own or are authorized to distribute.
 
-## Render/Firebase
+## Hosted bot setup
 
-Render variables: `TELEGRAM_BOT_TOKEN`, `FIREBASE_SERVICE_ACCOUNT_JSON` (secret), `FIREBASE_DATABASE_URL`, and `ADMIN_IDS` (comma-separated Telegram IDs). First startup imports the listed IDs into `/admins` in Realtime Database. The Firebase service-account JSON is not stored in the repository. Telegram API ID/hash are not needed for Bot API operations.
+Render variables: `TELEGRAM_BOT_TOKEN`, `FIREBASE_SERVICE_ACCOUNT_JSON` (secret), `FIREBASE_DATABASE_URL`, and `ADMIN_IDS` (comma-separated Telegram IDs). The Firebase service-account JSON is not stored in the repository. The hosted bot uses the Telegram Bot API and does not need a Telegram account API ID, API hash, or StringSession.
 
-The worker listens on Render's `PORT` with `/health`. Search shows a typing indicator, and document/video/animation delivery shows an upload action. `/ping` confirms the Telegram bot is responding. Without a Telegram token, the HTTP health endpoint remains active but polling is disabled.
+The worker listens on Render's `PORT` with `/health`. `/ping` confirms the bot is responding. Without a bot token, the health endpoint remains active but polling is disabled.
 
 ## User commands
 
-- `/start` — start/opt into bot and broadcasts
-- `/ping` — confirm bot is online
-- `/stop` — opt out of broadcast messages
-- Send a series title — search catalogue; results show ten per page with Previous/Next buttons
+- `/start` — start the bot and opt in to broadcasts
+- `/ping` — check whether the bot is online
+- `/my_plan` — view the current plan and daily usage
+- `/buy_premium` — view Premium price and contact details
+- `/stop` — opt out of broadcasts
+- Send a series title — search the catalogue; results show ten per page
+
+Titles are normalized for case, spaces, and punctuation. For example, `merry berry love S01 E01` matches a stored filename such as `merry.berry.love.S01E01.mkv`. The scalable index searches title prefixes, so start the query with the series title.
 
 ## Admin commands
 
-- `/admin` or `/help` — command help
-- `/claim <one-time code>` — optional first-admin setup if no Render `ADMIN_IDS` is configured
-- `/add <series title>` — then send/forward a document, video, audio, or animation; upload is stored in `/files` in RTDB automatically
-- `/cancel`
-- `/import_storage` — start a private, admin-only backfill session for older archive-channel posts; forward those posts to the bot, then use `/finish_import` (or `/cancel`)
-- `/finish_import` — report the imported/skipped totals and close the backfill session
-- `/list [keyword]`
-- `/delete <RTDB key>`
-- `/set_storage <channel ID or off>` or `/dbchannel <channel ID or off>` — configure database/archive channel; bot must be an administrator there to receive posts. Forward/upload files directly into this channel to auto-add them to RTDB; caption is used as title, otherwise the filename is used
-- Telegram’s Bot API cannot fetch a channel’s old message history on demand. To backfill existing posts, use `/import_storage` in a private chat and manually forward the old posts from the configured archive channel to the bot. It accepts only forwarded posts from that channel, skips files already in the catalogue, and expires after two hours. New files posted in the configured archive channel continue to be added automatically.
-- `/set_start <welcome text>` — change the welcome copy shown by `/start`; `/set_start default` restores the default
-- `/set_movie_button <@username or Telegram link or off>` — change or disable the green `Movie Bot` button shown by `/start`; defaults to `@mf_movie_bor`
-- `/set_join <channel ID or off> [join URL]` or `/forcejoin ...` — required channel; bot must be admin to verify membership
-- `/broadcast <text>` — send to users who have started the bot
-- `/admin_add <Telegram user ID>` / `/admin_remove <ID>`
-- `/admins`, `/config`, `/stats`
+- `/admin` or `/help` — show admin commands
+- `/claim <one-time code>` — optional first-admin setup if Render `ADMIN_IDS` is not configured
+- `/add <series title>` — then send or forward a supported file
+- `/list [keyword]` and `/delete <RTDB key>` — manage catalogue entries
+- `/set_storage <channel ID>` — set the primary archive destination while retaining other registered channels
+- `/storage_add <channel ID>` — register another archive/source channel
+- `/storage_remove <channel ID>` — unregister a channel
+- `/storage_channels` — list all registered channels
+- `/set_storage off` — clear all registered archive channels
+- `/reindex_catalog` and `/catalog_index` — build/resume and check the scalable search index
+- `/import_storage` — select one or more registered channels for local history import
+- `/finish_import` or `/cancel` — close or stop the active import
+- `/status`, `/config`, `/stats` — inspect settings and metrics
+- `/set_join`, `/forcejoin` — configure the required membership gate
+- `/broadcast <text>`, `/admin_add <ID>`, `/admin_remove <ID>`, `/admins` — user and admin controls
+- `/get_premium`, `/premium_users`, `/edit_premium`, `/remove_premium`, `/set_premium_price`, `/set_premium_contact` — Premium management
+- `/set_start <text|default>` and `/set_movie_button <username or URL|off>` — customize the start screen
+- `/bot_off` and `/bot_on` — enable or disable maintenance mode
 
-Private users are recorded under `/users`; catalogue entries, config, admins, and deletion jobs are stored under `/files`, `/config`, `/admins`, and `/deletions`. RTDB title search scans up to 3,000 records. Broadcast users can opt out with `/stop`.
+Telegram channel IDs are negative numeric IDs, such as `-1001234567890`. The bot must be a channel administrator to catalogue new posts automatically. `/add` copies uploads to the primary registered channel and stores the catalogue record in Firebase.
 
-All messages sent by the bot, including search pages, command replies, broadcasts, and delivered media, are queued for deletion after 15 minutes. Telegram bots cannot delete messages sent by users in a private chat, so users' own messages are not auto-deleted.
+## Build the catalogue index
 
-Additional admin controls: `/status` checks process/RTDB and reports channel state; `/forcejoin on` enables the saved gate, `/forcejoin off` disables it without erasing the channel, and `/forcejoin set <channel ID> [join URL]` updates and enables it. `/set_join off` also disables the gate while preserving the saved channel. Render `ADMIN_IDS` values are automatically synchronized into RTDB admins at startup.
+The bot's original search scanned only the first 3,000 catalogue records. The new index stores one normalized title entry per catalogue file and a separate file-ID lookup in Realtime Database. Search reads are bounded to at most 500 matching files, even when many files share a title. Duplicate checks use the file-ID lookup.
 
-`/status` also reports unique private users, total and active files, total searches, files received, files delivered, `/start` uses, force-join/storage settings, and the five most searched normalized terms. Counters/rankings are kept under `/stats` in RTDB.
+Run `/reindex_catalog` once before a large history import. The job reads records in batches, saves its cursor, and resumes after an interruption. Search remains available during the build, but only the first 3,000 catalogue records are scanned until indexing finishes. Confirm completion with `/catalog_index` before importing history.
 
-Inline controls use Telegram Bot API 9.4 styles: result choices and membership verification are blue (`primary`), channel join and the start-page `Movie Bot` button are green (`success`), and cancel is red (`danger`). Search-result buttons display `[file size] filename` (for example, `[155MB] Marco_2024`); older records have their Telegram file size fetched and cached on first search. The `style` field was added in the official Bot API 9.4 changelog.
+## Import old channel history from your own computer
+
+The Telegram Bot API does not provide old channel history. The optional Telethon utility uses your Telegram account locally to read history, then forwards supported file posts to the bot. Register each source channel with `/storage_add` first. Your Telegram account must have access to each source channel. Keep the bot running and start `/import_storage` in a private chat before forwarding.
+
+The StringSession is an account credential. Enter it only into the local script's hidden prompt. Never send it to the bot, chat, GitHub, or the hosted bot's environment. This importer does not save the StringSession or API hash to its checkpoint.
+
+On your own computer, clone or download this repository and install the optional dependency:
+
+```bash
+python3 -m venv .venv
+.venv/bin/pip install -r requirements-importer.txt
+```
+
+Run a dry scan first. It reads the selected histories but does not forward files or modify the checkpoint:
+
+```bash
+.venv/bin/python import_archive.py
+```
+
+Then choose the registered channel IDs at `/import_storage`, run the importer with explicit execution, and type `IMPORT` at its confirmation prompt:
+
+```bash
+.venv/bin/python import_archive.py --execute
+```
+
+The importer reads each channel oldest to newest, waits at least three seconds between files, pauses for Telegram flood-waits, and saves local progress to `telegram_import_checkpoint.json`. Rerun the same command after interruption to resume. At that pace, 200,000 file posts take about seven days, before flood-waits and non-file history are counted. It may forward a file again after an abrupt stop; the bot skips catalogue duplicates using the indexed Telegram file-ID lookup.
+
+The bot stores the selected channels and progress in Firebase. A bot process restart does not erase the import session; after the bot is responding again, the local importer can resume from its checkpoint. Keep the bot running during import. The session remains active until `/finish_import` or `/cancel`.
+
+Protected-content posts may not be forwardable. The importer does not download media or bypass Telegram restrictions. A bulk import has not been run as part of these code changes.
+
+## Data and privacy
+
+User records, catalogue entries, indexes, channel settings, admins, import sessions, and deletion jobs are stored in Firebase Realtime Database. The local importer checkpoint contains message IDs and counts only. Add local credentials and checkpoint files are excluded from Git.
+
+All messages sent by the bot, including search pages, command replies, broadcasts, and delivered media, are queued for deletion after 15 minutes. Telegram bots cannot delete messages sent by users in a private chat.
