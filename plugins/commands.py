@@ -1,7 +1,11 @@
+import asyncio
+import logging
 from datetime import datetime, timezone
 from pyrogram import filters
 from pyrogram.types import InlineKeyboardMarkup, InlineKeyboardButton
 from helpers.security import is_admin
+
+log = logging.getLogger(__name__)
 
 def register_command_handlers(app, db):
     def admin_filter(_, __, message):
@@ -10,14 +14,21 @@ def register_command_handlers(app, db):
 
     @app.on_message(filters.private & filters.command("start"))
     async def start(_, message):
-        db.users.update_one(
-            {"user_id": message.from_user.id},
-            {"$set": {"user_id": message.from_user.id, "last_seen": datetime.now(timezone.utc)}},
-            upsert=True,
-        )
+        user_id = message.from_user.id if message.from_user else None
+        log.info("Received /start from Telegram user_id=%s", user_id)
         await message.reply_text(
-            "Welcome to **MF Auto Filter Bot**\\n\\nSearch indexed files using `/search title`.\\nUse /help to see commands."
+            "Welcome to **MF Auto Filter Bot**\n\nSearch indexed files using `/search title`.\nUse /help to see commands."
         )
+        if user_id is not None:
+            try:
+                await asyncio.to_thread(
+                    db.users.update_one,
+                    {"user_id": user_id},
+                    {"$set": {"user_id": user_id, "last_seen": datetime.now(timezone.utc)}},
+                    upsert=True,
+                )
+            except Exception:
+                log.exception("Could not register user during /start; reply was already sent")
 
     @app.on_message(filters.private & filters.command("help"))
     async def help_cmd(_, message):
