@@ -1,7 +1,8 @@
-.env
-*.session
-*.session-journal
 __pycache__/
 *.py[cod]
 .venv/
-venv/
+.env
+service-account*.json
+firebase-service-account*.json
+*service-account*.json
+.pytest_cache/

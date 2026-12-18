@@ -1,68 +1,31 @@
-# MF Auto Filter Bot
+# MF AUTO FILTER BOT (Firebase Realtime Database)
 
-Initial modular implementation for a Telegram auto-filter bot.
+Python 3.11.11 / Pyrogram / Firebase Admin SDK / aiohttp. This repository contains a runnable baseline with Firebase initialization, channel media indexing with deduplication, filename parsing, simple search ranking, channel-management commands, `/start`, `/help`, and `/health`.
 
-## Implemented in this starter build
-- Pyrogram bot startup and MongoDB Atlas connection.
-- Multiple database channels stored in MongoDB (no `DATABASE_CHANNEL_ID` ENV).
-- Admin commands to add, list, enable, disable and remove channel configurations.
-- Automatic indexing of documents, videos, audio and animations posted in configured channels.
-- Basic filename parser for SxxEyy, 1x05 and Season/Episode patterns.
-- Basic text search with search-history recording.
-- Cached Telegram media delivery using stored file IDs.
-- Render Web Service HTTP `/health` endpoint.
+## Security and setup
 
-## Requirements
-- Python 3.10+
-- Telegram API credentials from https://my.telegram.org
-- Bot token from @BotFather
-- MongoDB Atlas database
-- Bot must be an administrator in every database channel it indexes.
+Create a Firebase Realtime Database and a least-privilege service account. Set `FIREBASE_DATABASE_URL` to the database URL and `FIREBASE_SERVICE_ACCOUNT` to the service account JSON string or Base64-encoded JSON. Never commit the credential. The uploaded credential file, if provided, must remain outside the repository; rotate/revoke it if it was exposed to any unintended party. The included database rules deny client-side reads and writes; Admin SDK uses server-side credentials and is not constrained by client rules.
 
-## Environment variables
-Required:
-- `API_ID`
-- `API_HASH`
-- `BOT_TOKEN`
-- `MONGO_URI`
-- `ADMIN_IDS` (comma-separated Telegram user IDs)
+Required variables: `API_ID`, `API_HASH`, `BOT_TOKEN`, `OWNER_ID`, `FIREBASE_DATABASE_URL`, `FIREBASE_SERVICE_ACCOUNT`. Optional: comma-separated `ADMIN_IDS`, `LOG_CHANNEL_ID`, `PORT` (default 10000).
 
-Optional:
-- `OWNER_ID`
-- `DATABASE_NAME` (default `mf_autofilter`)
-- `PORT` (Render supplies this)
-- `LOG_LEVEL`
+Install and run:
 
-Do not add `DATABASE_CHANNEL_ID`. Add channels through the bot using `/addchannel CHANNEL_ID`.
-
-## Run locally
-```bash
-python -m venv .venv
-source .venv/bin/activate  # Windows: .venv\\Scripts\\activate
+```sh
+python3.11 -m venv .venv && . .venv/bin/activate
 pip install -r requirements.txt
-cp .env.example .env
-# Fill .env, then load it using your deployment environment or a dotenv runner.
 python bot.py
 ```
 
-## Admin commands
-- `/admin`
-- `/addchannel -1001234567890`
-- `/channels`
-- `/enablechannel -1001234567890`
-- `/disablechannel -1001234567890`
-- `/delchannel -1001234567890`
-- `/stats` is available through the Admin menu.
+Add the bot to a Telegram channel as administrator, then as an authorized admin use `/addchannel <channel_id or @username>`. Indexed media metadata goes to `/files` with a deduplication key at `/file_unique_ids`. `/admin` opens the currently implemented inline channel listing. Send a title to search. `/health` returns HTTP JSON.
 
-The bot must be added as an administrator to a channel before it can index new channel posts. Add one channel at a time and verify it appears in `/channels`.
+## Render and GitHub
 
-## Render deployment
-Create a **Web Service** connected to this GitHub repository:
-- Build command: `pip install -r requirements.txt`
-- Start command: `python bot.py`
-- Health check path: `/health`
+Push this repository to a private GitHub repository; enable automatic deploy in Render and configure the environment variables in the Render dashboard. `render.yaml` deliberately marks secrets as `sync: false`. Do not add the Firebase service-account JSON file to Git. Render uses Python 3.11.11 and exposes the aiohttp health endpoint.
 
-Set environment variables in Render Dashboard. Never commit `.env`, bot tokens, API hashes, MongoDB credentials or session files.
+## Firebase
 
-## Important scope note
-This is the first runnable foundation, not the complete final feature set. Advanced season/quality/episode inline navigation, backward history scanner, payments, PRO/MAX/ULTRA subscriptions, referrals, backups/restore, bulk operations, multilingual UI, typo-tolerant search, request workflow, monitoring and scheduled jobs still need implementation and testing before production use. The current search and admin flows are intentionally basic.
+Deploy `firebase/database.rules.json` and `firebase/database.indexes.json` as part of Firebase configuration. Index definitions support the associated paths; the current baseline search uses a purpose-built `/search_index/{first_letter}` lookup path but does not yet populate it automatically.
+
+## Implemented vs not yet complete
+
+Implemented core scaffold is not the entire feature list in the supplied master prompt. Full admin modules, history scan/resume, populated smart-search indexes, movie/series selection UI, premium/subscriptions, referrals, payment review, requests, broadcast, backups, broken-file audits, localization integration, and comprehensive callback workflows are not implemented and are not claimed as working. Firebase and Telegram live integration tests require valid deployment credentials and configured bot/channel access. Run `pytest` for the included pure unit tests.

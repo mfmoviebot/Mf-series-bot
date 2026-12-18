@@ -1,0 +1,10 @@
+{
+  "rules": {
+    "files": { ".indexOn": ["file_unique_id", "source_channel_id", "classification", "indexed_at"] },
+    "movies": { ".indexOn": ["normalized_title", "updated_at"] },
+    "series": { ".indexOn": ["normalized_title", "updated_at"] },
+    "users": { ".indexOn": ["last_seen"] },
+    "payments": { ".indexOn": ["user_id", "status", "created_at"] },
+    "requests": { ".indexOn": ["user_id", "status", "created_at"] }
+  }
+}

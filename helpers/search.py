@@ -1,0 +1,15 @@
+"""Bounded in-memory fuzzy ranking helper; query only Firebase's normalized lookup paths."""
+import re
+from difflib import SequenceMatcher
+
+def normalize(s): return re.sub(r"[^a-z0-9]+"," ",(s or "").lower()).strip()
+def rank(query, records, limit=10):
+    q=normalize(query)
+    if not q:return []
+    scored=[]
+    for key,item in records.items():
+        title=normalize(item.get("search_title") or item.get("title") or item.get("movie_title") or item.get("series_name"))
+        if not title: continue
+        score=1.0 if q in title else SequenceMatcher(None,q,title).ratio()
+        if score>=.48: scored.append((score,key,item))
+    return [{"id":k,**v,"score":round(s,3)} for s,k,v in sorted(scored,key=lambda x:(-x[0],normalize(x[2].get("title", ""))))[:limit]]

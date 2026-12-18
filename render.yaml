@@ -2,24 +2,28 @@ services:
   - type: web
     name: mf-auto-filter-bot
     runtime: python
-    plan: starter
+    plan: free
     buildCommand: pip install -r requirements.txt
     startCommand: python bot.py
     healthCheckPath: /health
     envVars:
+      - key: PYTHON_VERSION
+        value: 3.11.11
+      - key: PORT
+        value: 10000
       - key: API_ID
         sync: false
       - key: API_HASH
         sync: false
       - key: BOT_TOKEN
         sync: false
-      - key: DB_URL
-        sync: false
       - key: ADMIN_IDS
         sync: false
       - key: OWNER_ID
         sync: false
-      - key: PORT
-        value: "10000"
-      - key: PYTHON_VERSION
-        value: "3.12.3"
+      - key: FIREBASE_DATABASE_URL
+        sync: false
+      - key: FIREBASE_SERVICE_ACCOUNT
+        sync: false
+      - key: LOG_CHANNEL_ID
+        sync: false
