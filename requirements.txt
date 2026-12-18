@@ -1,2 +1,5 @@
-python-telegram-bot>=21.0,<23.0
-firebase-admin>=6.5,<8.0
+Pyrogram==2.0.106
+TgCrypto==1.2.5
+pymongo[srv]==4.10.1
+aiohttp==3.10.11
+dnspython==2.7.0

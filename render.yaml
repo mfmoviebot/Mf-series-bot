@@ -1,19 +1,23 @@
 services:
   - type: web
-    name: mf-series-bot
+    name: mf-auto-filter-bot
     runtime: python
-    plan: free
+    plan: starter
     buildCommand: pip install -r requirements.txt
     startCommand: python bot.py
     healthCheckPath: /health
     envVars:
-      - key: TELEGRAM_BOT_TOKEN
+      - key: API_ID
         sync: false
-      - key: FIREBASE_SERVICE_ACCOUNT_JSON
+      - key: API_HASH
         sync: false
-      - key: FIREBASE_DATABASE_URL
-        value: https://mf-series-bot-db-default-rtdb.firebaseio.com
+      - key: BOT_TOKEN
+        sync: false
+      - key: MONGO_URI
+        sync: false
       - key: ADMIN_IDS
         sync: false
-      - key: LOG_LEVEL
-        value: INFO
+      - key: OWNER_ID
+        sync: false
+      - key: PORT
+        value: "10000"

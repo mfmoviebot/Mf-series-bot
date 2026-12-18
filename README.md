@@ -1,44 +1,68 @@
-# MF SERIES BOT
+# MF Auto Filter Bot
 
-Python Telegram catalogue bot using Firebase Realtime Database. It supports title search with ten results per page, inline file choices, force-join verification, user broadcasts, 15-minute auto-deletion of bot messages/files, and a Render health endpoint.
+Initial modular implementation for a Telegram auto-filter bot.
 
-Only share media you own or are authorized to distribute.
+## Implemented in this starter build
+- Pyrogram bot startup and MongoDB Atlas connection.
+- Multiple database channels stored in MongoDB (no `DATABASE_CHANNEL_ID` ENV).
+- Admin commands to add, list, enable, disable and remove channel configurations.
+- Automatic indexing of documents, videos, audio and animations posted in configured channels.
+- Basic filename parser for SxxEyy, 1x05 and Season/Episode patterns.
+- Basic text search with search-history recording.
+- Cached Telegram media delivery using stored file IDs.
+- Render Web Service HTTP `/health` endpoint.
 
-## Render/Firebase
+## Requirements
+- Python 3.10+
+- Telegram API credentials from https://my.telegram.org
+- Bot token from @BotFather
+- MongoDB Atlas database
+- Bot must be an administrator in every database channel it indexes.
 
-Render variables: `TELEGRAM_BOT_TOKEN`, `FIREBASE_SERVICE_ACCOUNT_JSON` (secret), `FIREBASE_DATABASE_URL`, and `ADMIN_IDS` (comma-separated Telegram IDs). First startup imports the listed IDs into `/admins` in Realtime Database. The Firebase service-account JSON is not stored in the repository. Telegram API ID/hash are not needed for Bot API operations.
+## Environment variables
+Required:
+- `API_ID`
+- `API_HASH`
+- `BOT_TOKEN`
+- `MONGO_URI`
+- `ADMIN_IDS` (comma-separated Telegram user IDs)
 
-The worker listens on Render's `PORT` with `/health`. Search shows a typing indicator, and document/video/animation delivery shows an upload action. `/ping` confirms the Telegram bot is responding. Without a Telegram token, the HTTP health endpoint remains active but polling is disabled.
+Optional:
+- `OWNER_ID`
+- `DATABASE_NAME` (default `mf_autofilter`)
+- `PORT` (Render supplies this)
+- `LOG_LEVEL`
 
-## User commands
+Do not add `DATABASE_CHANNEL_ID`. Add channels through the bot using `/addchannel CHANNEL_ID`.
 
-- `/start` — start/opt into bot and broadcasts
-- `/ping` — confirm bot is online
-- `/stop` — opt out of broadcast messages
-- Send a series title — search catalogue; results show ten per page with Previous/Next buttons
+## Run locally
+```bash
+python -m venv .venv
+source .venv/bin/activate  # Windows: .venv\\Scripts\\activate
+pip install -r requirements.txt
+cp .env.example .env
+# Fill .env, then load it using your deployment environment or a dotenv runner.
+python bot.py
+```
 
 ## Admin commands
+- `/admin`
+- `/addchannel -1001234567890`
+- `/channels`
+- `/enablechannel -1001234567890`
+- `/disablechannel -1001234567890`
+- `/delchannel -1001234567890`
+- `/stats` is available through the Admin menu.
 
-- `/admin` or `/help` — command help
-- `/claim <one-time code>` — optional first-admin setup if no Render `ADMIN_IDS` is configured
-- `/add <series title>` — then send/forward a document, video, audio, or animation; upload is stored in `/files` in RTDB automatically
-- `/cancel`
-- `/list [keyword]`
-- `/delete <RTDB key>`
-- `/set_storage <channel ID or off>` or `/dbchannel <channel ID or off>` — configure database/archive channel; bot must be an administrator there to receive posts. Forward/upload files directly into this channel to auto-add them to RTDB; caption is used as title, otherwise the filename is used
-- `/set_start <welcome text>` — change the welcome copy shown by `/start`; `/set_start default` restores the default
-- `/set_movie_button <@username or Telegram link or off>` — change or disable the green `Movie Bot` button shown by `/start`; defaults to `@mf_movie_bor`
-- `/set_join <channel ID or off> [join URL]` or `/forcejoin ...` — required channel; bot must be admin to verify membership
-- `/broadcast <text>` — send to users who have started the bot
-- `/admin_add <Telegram user ID>` / `/admin_remove <ID>`
-- `/admins`, `/config`, `/stats`
+The bot must be added as an administrator to a channel before it can index new channel posts. Add one channel at a time and verify it appears in `/channels`.
 
-Private users are recorded under `/users`; catalogue entries, config, admins, and deletion jobs are stored under `/files`, `/config`, `/admins`, and `/deletions`. RTDB title search scans up to 3,000 records. Broadcast users can opt out with `/stop`.
+## Render deployment
+Create a **Web Service** connected to this GitHub repository:
+- Build command: `pip install -r requirements.txt`
+- Start command: `python bot.py`
+- Health check path: `/health`
 
-All messages sent by the bot, including search pages, command replies, broadcasts, and delivered media, are queued for deletion after 15 minutes. Telegram bots cannot delete messages sent by users in a private chat, so users' own messages are not auto-deleted.
+Set environment variables in Render Dashboard. Never commit `.env`, bot tokens, API hashes, MongoDB credentials or session files.
 
-Additional admin controls: `/status` checks process/RTDB and reports channel state; `/forcejoin on` enables the saved gate, `/forcejoin off` disables it without erasing the channel, and `/forcejoin set <channel ID> [join URL]` updates and enables it. `/set_join off` also disables the gate while preserving the saved channel. Render `ADMIN_IDS` values are automatically synchronized into RTDB admins at startup.
-
-`/status` also reports unique private users, total and active files, total searches, files received, files delivered, `/start` uses, force-join/storage settings, and the five most searched normalized terms. Counters/rankings are kept under `/stats` in RTDB.
-
-Inline controls use Telegram Bot API 9.4 styles: result choices and membership verification are blue (`primary`), channel join and the start-page `Movie Bot` button are green (`success`), and cancel is red (`danger`). Search-result buttons display `[file size] filename` (for example, `[155MB] Marco_2024`); older records have their Telegram file size fetched and cached on first search. The `style` field was added in the official Bot API 9.4 changelog.
+## Important scope note
+This is the first runnable foundation, not the complete final feature set. Advanced season/quality/episode inline navigation, backward history scanner, payments, PRO/MAX/ULTRA subscriptions, referrals, backups/restore, bulk operations, multilingual UI, typo-tolerant search, request workflow, monitoring and scheduled jobs still need implementation and testing before production use. The current search and admin flows are intentionally basic.
