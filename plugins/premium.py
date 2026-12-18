@@ -19,7 +19,7 @@ def register(app, cfg):
         except PermissionDenied:
             return await message.reply_text("Not authorized.")
         if len(message.command) != 5:
-            return await message.reply_text("Usage: /setplan <PRO|MAX|ULTRA> <price> <currency> <duration_days>")
+            return await message.reply_text("Usage: /setplan PRO_or_MAX_or_ULTRA price currency duration_days")
         name = message.command[1].upper()
         if name not in {"PRO", "MAX", "ULTRA"}:
             return await message.reply_text("Plan must be PRO, MAX, or ULTRA.")
@@ -43,7 +43,7 @@ def register(app, cfg):
         text = " ".join(message.command[1:]).strip()
         if not text:
             existing = await store.get("settings/payment_instructions") or "Not configured."
-            return await message.reply_text(f"Current payment instructions:\n{existing}\n\nSet with /payment_instructions <instructions>")
+            return await message.reply_text(f"Current payment instructions:\n{existing}\n\nSet with /payment_instructions instructions")
         if len(text) > 1500:
             return await message.reply_text("Instructions must be 1,500 characters or fewer.")
         await store.set("settings/payment_instructions", text)
@@ -57,12 +57,12 @@ def register(app, cfg):
             return await message.reply_text("No subscription plans are currently configured.")
         instructions = await store.get("settings/payment_instructions") or "Contact the bot owner for payment instructions."
         lines = [f"{key}: {item.get('price', '—')} {item.get('currency', '')} · {item.get('duration_days', '—')} days" for key, item in active]
-        await message.reply_text("Plans:\n" + "\n".join(lines) + "\n\n" + str(instructions) + "\nAfter paying, submit: /pay <plan> <transaction_reference>")
+        await message.reply_text("Plans:\n" + "\n".join(lines) + "\n\n" + str(instructions) + "\nAfter paying, submit: /pay plan transaction_reference")
 
     @app.on_message(filters.command("pay"))
     async def submit(_, message):
         if not message.from_user or len(message.command) != 3:
-            return await message.reply_text("Usage: /pay <plan> <transaction_reference>. Submit a reference that an administrator can independently verify.")
+            return await message.reply_text("Usage: /pay plan transaction_reference. Submit a reference that an administrator can independently verify.")
         requested_plan, reference = message.command[1].upper(), message.command[2]
         plans = await store.get("premium_plans") or {}
         plan_id = requested_plan if requested_plan in plans else requested_plan.lower()
@@ -97,7 +97,7 @@ def register(app, cfg):
                 ]])
                 await message.reply_text(text, reply_markup=keyboard)
             else:
-                await message.reply_text(text + f"\nReview with /review_payment <approve|reject> {ref}")
+                await message.reply_text(text + f"\nReview with /review_payment approve_or_reject {ref}")
 
     async def review_payment(ref, approved, admin_id):
         item = await payments.get_payment(ref)
@@ -139,7 +139,7 @@ def register(app, cfg):
     @app.on_message(filters.command("review_payment"))
     async def review_command(_, message):
         if not message.from_user or len(message.command) != 3 or message.command[1].lower() not in {"approve", "reject"}:
-            return await message.reply_text("Usage: /review_payment <approve|reject> <transaction_reference>")
+            return await message.reply_text("Usage: /review_payment approve_or_reject transaction_reference")
         try:
             await require_admin(message.from_user.id, cfg.owner_id, cfg.admin_ids)
             approved = message.command[1].lower() == "approve"

@@ -51,9 +51,9 @@ def register(app):
     async def help_cmd(_, message):
         profile = await get_user(message.from_user.id) if message.from_user else None
         lang = (profile or {}).get("language", "en")
-        text = "Send a title to search. Commands: /start, /request <title>, /myrequests, /searchhistory, /clearhistory, /recent, /plans, /pay. Admins: /admin, /addchannel, /history, /history_status."
+        text = "Send a title to search. Commands: /start, /request title, /myrequests, /searchhistory, /clearhistory, /recent, /plans, /pay. Admins: /admin, /addchannel, /history, /history_status."
         if lang == "ml":
-            text = "திரைப்படம்/தொடர் பெயரை அனுப்பித் தேடுங்கள். கட்டளைகள்: /start, /request <பெயர்>, /myrequests, /searchhistory, /clearhistory, /recent."
+            text = "திரைப்படம்/தொடர் பெயரை அனுப்பித் தேடுங்கள். கட்டளைகள்: /start, /request பெயர், /myrequests, /searchhistory, /clearhistory, /recent."
         await message.reply_text(text)
 
     @app.on_callback_query(filters.regex(r"^user:(search|requests|history|recent|referral|language|help|about)$"))
@@ -64,7 +64,7 @@ def register(app):
             await query.answer("Send a movie or series title as a message.", show_alert=True)
         elif action == "requests":
             rows = await request_db.list_user_requests(query.from_user.id, limit=10)
-            text = "Your requests:\n" + "\n".join(f"• {r['text']} — {r['status']}" for r in rows) if rows else "You have no requests. Submit with /request <title>."
+            text = "Your requests:\n" + "\n".join(f"• {r['text']} — {r['status']}" for r in rows) if rows else "You have no requests. Submit with /request title."
             await query.message.reply_text(text)
             await query.answer()
         elif action == "history":
@@ -89,7 +89,7 @@ def register(app):
             await query.message.reply_text("Choose language / மொழியைத் தேர்ந்தெடுக்கவும்:", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("English", callback_data="lang:en"), InlineKeyboardButton("മലയാളം", callback_data="lang:ml")]]))
             await query.answer()
         elif action == "help":
-            await query.message.reply_text("Send a title to search. Use /request <title> to request media; /myrequests to review your requests.")
+            await query.message.reply_text("Send a title to search. Use /request title to request media; /myrequests to review your requests.")
             await query.answer()
         else:
             await query.message.reply_text("MF AUTO FILTER BOT — Movie and series index search. Search and delivery depend on configured database channels.")

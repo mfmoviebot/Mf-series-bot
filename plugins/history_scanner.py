@@ -159,7 +159,7 @@ def register(app, cfg):
             return
         args = getattr(message, "command", [])
         if len(args) < 2:
-            return await message.reply_text("Usage: /history <channel link, @username, or channel ID>")
+            return await message.reply_text("Usage: /history channel_link_or_username_or_id")
         try:
             chat = await resolve(args[1])
             channels = await store.get("database_channels") or {}
@@ -193,7 +193,7 @@ def register(app, cfg):
     async def cancel(_, message):
         if not await allowed(message): return
         args = getattr(message, "command", [])
-        if len(args) < 2: return await message.reply_text("Usage: /history_cancel <channel link, @username, or channel ID>")
+        if len(args) < 2: return await message.reply_text("Usage: /history_cancel channel_link_or_username_or_id")
         try: chat = await resolve(args[1])
         except Exception: return await message.reply_text("Could not resolve channel.")
         done = await scanner.cancel(chat.id)
@@ -203,7 +203,7 @@ def register(app, cfg):
     async def resume(_, message):
         if not await allowed(message): return
         args = getattr(message, "command", [])
-        if len(args) < 2: return await message.reply_text("Usage: /history_resume <channel link, @username, or channel ID>")
+        if len(args) < 2: return await message.reply_text("Usage: /history_resume channel_link_or_username_or_id")
         try:
             chat = await resolve(args[1])
             state = await get_scan(str(chat.id))
@@ -218,7 +218,7 @@ def register(app, cfg):
     async def logs(_, message):
         if not await allowed(message): return
         args = getattr(message, "command", [])
-        if len(args) < 2: return await message.reply_text("Usage: /history_logs <channel link, @username, or channel ID>")
+        if len(args) < 2: return await message.reply_text("Usage: /history_logs channel_link_or_username_or_id")
         try: chat = await resolve(args[1])
         except Exception: return await message.reply_text("Could not resolve channel.")
         entries = await get_logs(chat.id, 10)

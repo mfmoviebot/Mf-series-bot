@@ -1,5 +1,6 @@
 """Owner/admin controls for channel indexing configuration."""
-from pyrogram import filters
+import time
+from pyrogram import StopPropagation, filters
 from pyrogram.types import InlineKeyboardMarkup, InlineKeyboardButton
 from database.channels import list_channels, save_channel, remove_channel
 from database.firebase import FirebaseStore
@@ -10,8 +11,25 @@ store = FirebaseStore()
 
 
 def register(app, cfg):
+    pending_add_channel = {}
+
     async def is_admin(uid):
         return await has_admin_access(uid, cfg.owner_id, cfg.admin_ids)
+
+    async def add_verified_channel(message, reference):
+        if not reference or len(reference) > 256 or any(ch.isspace() for ch in reference):
+            return await message.reply_text("Send one channel ID (for example, -1001234567890) or public username (for example, @mychannel).")
+        try:
+            chat = await app.get_chat(reference)
+            member = await app.get_chat_member(chat.id, "me")
+            status = str(member.status).lower().split(".")[-1]
+            if status not in ("administrator", "owner", "creator"):
+                return await message.reply_text("Add the bot as a channel administrator first, then try again.")
+            await save_channel(chat.id, chat.title or str(chat.id), chat.username, True)
+            await store.update("channel_indexing/" + str(chat.id), {"enabled": True, "last_configured_at": datetime.now(timezone.utc).isoformat()})
+            await message.reply_text(f"Channel verified and enabled for indexing: {chat.title} ({chat.id})")
+        except Exception:
+            await message.reply_text("Could not verify this channel. Check its ID/username and make sure the bot is an administrator there.")
 
     async def reject(query):
         await query.answer("Not authorized", show_alert=True)
@@ -52,7 +70,7 @@ def register(app, cfg):
             buttons.append([InlineKeyboardButton(f"{channel.get('title', cid)} · {state}", callback_data=f"adm:toggle:{cid}")])
             buttons.append([InlineKeyboardButton(f"Remove {channel.get('title', cid)}", callback_data=f"adm:remove:{cid}")])
         buttons.append([InlineKeyboardButton("Refresh", callback_data="adm:channels"), InlineKeyboardButton("Back", callback_data="adm:home")])
-        text = "Database channels\nUse /addchannel <channel_id or @username> to add a verified channel. Toggle or remove a channel below; removing it keeps indexed files."
+        text = "Database channels\nUse /addchannel -1001234567890 or /addchannel @mychannel. You can also send /addchannel first and then send the ID or username. Toggle or remove a channel below; removing it keeps indexed files."
         await query.message.edit_text(text, reply_markup=InlineKeyboardMarkup(buttons))
         await query.answer()
 
@@ -97,18 +115,28 @@ def register(app, cfg):
         if not message.from_user or not await is_admin(message.from_user.id):
             return
         if len(message.command) < 2:
-            return await message.reply_text("Usage: /addchannel <channel_id or @username>. The bot must be an administrator there.")
-        try:
-            chat = await app.get_chat(message.command[1])
-            member = await app.get_chat_member(chat.id, "me")
-            status = str(member.status).lower().split(".")[-1]
-            if status not in ("administrator", "owner", "creator"):
-                return await message.reply_text("Bot must be an administrator in that channel.")
-            await save_channel(chat.id, chat.title or str(chat.id), chat.username, True)
-            await store.update("channel_indexing/" + str(chat.id), {"enabled": True, "last_configured_at": datetime.now(timezone.utc).isoformat()})
-            await message.reply_text(f"Channel verified and enabled for indexing: {chat.title} ({chat.id})")
-        except Exception:
-            await message.reply_text("Could not verify the channel. Check the link/ID and bot administrator access.")
+            pending_add_channel[message.from_user.id] = time.monotonic() + 600
+            return await message.reply_text("Send the channel ID (for example, -1001234567890) or public username (for example, @mychannel) in your next message. The bot must be a channel administrator.")
+        await add_verified_channel(message, message.command[1].strip())
+
+    @app.on_message(filters.text, group=-1)
+    async def add_channel_reply(_, message):
+        if not message.from_user:
+            return
+        expires_at = pending_add_channel.get(message.from_user.id)
+        if not expires_at:
+            return
+        if time.monotonic() >= expires_at:
+            pending_add_channel.pop(message.from_user.id, None)
+            return
+        if not message.text or message.text.lstrip().startswith("/"):
+            return
+        pending_add_channel.pop(message.from_user.id, None)
+        if not await is_admin(message.from_user.id):
+            await message.reply_text("Not authorized.")
+            raise StopPropagation
+        await add_verified_channel(message, message.text.strip())
+        raise StopPropagation
 
     @app.on_message(filters.command(["channels", "listchannels"]))
     async def show_channels(_, message):

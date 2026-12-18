@@ -14,7 +14,7 @@ def register(app, cfg):
         await touch_user(message.from_user)
         text = " ".join(message.command[1:]).strip() if len(message.command) > 1 else ""
         if not text:
-            return await message.reply_text("Usage: /request <movie or series title>")
+            return await message.reply_text("Usage: /request movie_or_series_title")
         try:
             key = await request_db.create_request(message.from_user.id, text)
         except ValueError as exc:
