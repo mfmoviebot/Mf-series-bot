@@ -4,20 +4,21 @@ from pyrogram.types import InlineKeyboardMarkup, InlineKeyboardButton
 from database.channels import list_channels, save_channel, remove_channel
 from database.firebase import FirebaseStore
 from datetime import datetime, timezone
+from helpers.permissions import is_admin as has_admin_access
 
 store = FirebaseStore()
 
 
 def register(app, cfg):
-    def is_admin(uid):
-        return uid == cfg.owner_id or uid in cfg.admin_ids
+    async def is_admin(uid):
+        return await has_admin_access(uid, cfg.owner_id, cfg.admin_ids)
 
     async def reject(query):
         await query.answer("Not authorized", show_alert=True)
 
     @app.on_message(filters.command("admin"))
     async def panel(_, message):
-        if not is_admin(message.from_user.id):
+        if not message.from_user or not await is_admin(message.from_user.id):
             return
         keyboard = InlineKeyboardMarkup([
             [InlineKeyboardButton("Database channels", callback_data="adm:channels")],
@@ -28,7 +29,7 @@ def register(app, cfg):
 
     @app.on_callback_query(filters.regex(r"^adm:(channels|stats|close)$"))
     async def panel_actions(_, query):
-        if not is_admin(query.from_user.id):
+        if not await is_admin(query.from_user.id):
             return await reject(query)
         action = query.matches[0].group(1)
         if action == "close":
@@ -57,7 +58,7 @@ def register(app, cfg):
 
     @app.on_callback_query(filters.regex(r"^adm:home$"))
     async def back_home(_, query):
-        if not is_admin(query.from_user.id):
+        if not await is_admin(query.from_user.id):
             return await reject(query)
         await query.message.edit_text("MF AUTO FILTER BOT — Admin Panel", reply_markup=InlineKeyboardMarkup([
             [InlineKeyboardButton("Database channels", callback_data="adm:channels")],
@@ -67,7 +68,7 @@ def register(app, cfg):
 
     @app.on_callback_query(filters.regex(r"^adm:(toggle|remove):(-?\d+)$"))
     async def channel_action(_, query):
-        if not is_admin(query.from_user.id):
+        if not await is_admin(query.from_user.id):
             return await reject(query)
         action, cid = query.matches[0].group(1), query.matches[0].group(2)
         channels = await list_channels()
@@ -93,7 +94,7 @@ def register(app, cfg):
 
     @app.on_message(filters.command("addchannel"))
     async def add_channel(_, message):
-        if not is_admin(message.from_user.id):
+        if not message.from_user or not await is_admin(message.from_user.id):
             return
         if len(message.command) < 2:
             return await message.reply_text("Usage: /addchannel <channel_id or @username>. The bot must be an administrator there.")
@@ -111,7 +112,7 @@ def register(app, cfg):
 
     @app.on_message(filters.command(["channels", "listchannels"]))
     async def show_channels(_, message):
-        if not is_admin(message.from_user.id):
+        if not message.from_user or not await is_admin(message.from_user.id):
             return
         data = await list_channels()
         text = "\n".join(f"{key}: {v.get('title', 'Untitled')} — {'enabled' if v.get('enabled', True) else 'disabled'}" for key, v in data.items())

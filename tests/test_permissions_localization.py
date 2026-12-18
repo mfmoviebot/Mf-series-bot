@@ -6,15 +6,14 @@ from helpers import localization, permissions
 
 
 def test_permission_helpers_config_and_registry(monkeypatch):
-    assert asyncio.run(permissions.is_admin(10, 10, set()))
-    assert asyncio.run(permissions.is_admin(20, 10, {20}))
-    assert not asyncio.run(permissions.is_admin(30, 10, set()))
-
     async def registry(uid, owner):
         return uid == 30 or uid == owner
 
     monkeypatch.setattr(permissions, "_registry_is_admin", registry)
+    assert asyncio.run(permissions.is_admin(10, 10, set()))
+    assert asyncio.run(permissions.is_admin(20, 10, {20}))
     assert asyncio.run(permissions.is_admin(30, 10))
+    assert asyncio.run(permissions.is_admin(30, 10, set()))
     with pytest.raises(permissions.PermissionDenied):
         asyncio.run(permissions.require_admin(31, 10, set()))
     assert asyncio.run(permissions.require_admin(10, 10))

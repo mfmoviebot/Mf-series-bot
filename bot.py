@@ -9,6 +9,7 @@ from config import load_config
 from firebase_config import initialize_firebase
 from plugins import start, search, channel_index, admin, requests, history_scanner, premium, referral
 from database.firebase import FirebaseStore
+from helpers.command_menu import install_command_menu
 
 logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"), format="%(asctime)s %(levelname)s %(name)s %(message)s")
 log = logging.getLogger("mfbot")
@@ -60,6 +61,11 @@ async def main():
             pass
     try:
         await app.start()
+        try:
+            await install_command_menu(app)
+            log.info("Telegram command menus updated")
+        except Exception as exc:
+            log.error("Telegram command menu update failed (%s)", type(exc).__name__)
         state["telegram_ready"] = True
         from datetime import datetime, timezone
         state["started_at"] = datetime.now(timezone.utc).isoformat()

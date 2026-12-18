@@ -155,10 +155,10 @@ def test_commands_register_server_side_owner_admin_checks():
     cfg = SimpleNamespace(owner_id=10, admin_ids={20})
     monkeypatch = pytest.MonkeyPatch()
     monkeypatch.setattr(history_scanner, "filters", Filters)
-    try:
-        history_scanner.register(app, cfg)
-    finally:
-        monkeypatch.undo()
+    async def no_registry_access(user_id, owner_id, admin_ids=None):
+        return False
+    monkeypatch.setattr(history_scanner, "has_admin_access", no_registry_access)
+    history_scanner.register(app, cfg)
     assert len(app.handlers) == 5
 
     class ReplyMessage:
@@ -170,5 +170,8 @@ def test_commands_register_server_side_owner_admin_checks():
 
     async def run():
         await app.handlers[0](None, msg)
-    asyncio.run(run())
-    assert msg.replies == ["Not authorized."]
+    try:
+        asyncio.run(run())
+        assert msg.replies == ["Not authorized."]
+    finally:
+        monkeypatch.undo()

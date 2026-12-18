@@ -29,11 +29,11 @@ The app binds its HTTP server to `0.0.0.0:$PORT`; `/health` is liveness and `/re
 - `/searchhistory`, `/clearhistory`, and `/recent`: manage user search/recent history.
 - `/plans` and `/pay <plan> <transaction_reference>`: view configured plans and submit a transaction reference for manual review.
 - `/referral`: get a referral link and attributed signup count.
-- `/help`: show commands.
+- `/help`: show command help. Telegram's command menu is synced on startup in English and Malayalam and includes each implemented user and admin slash command.
 
 ## Admin commands
 
-Owner ID and `ADMIN_IDS` are authorized. `/admin` opens channel/indexing controls. `/addchannel <channel ID or @username>` verifies that the bot is a channel administrator. `/channels` lists configured channels. Inline channel actions enable/disable or remove configuration; removing a channel does not remove indexed records. `/history <channel link|username|ID>`, `/history_status`, `/history_cancel <channel>`, `/history_resume <channel>`, and `/history_logs <channel>` operate on channel history scans. `/request_queue` opens request reviews. `/setplan <PRO|MAX|ULTRA> <price> <currency> <duration_days>` configures a plan and `/payment_instructions <text>` sets the manual instructions. `/payments` opens pending payments for manual approval; approval activates the configured plan, while screenshots alone are never treated as verification. `/referrals` shows referral attribution count. Admin checks are performed server-side.
+Owner ID, `ADMIN_IDS`, and active records in Firebase `/admins` are authorized. `/admin` opens channel/indexing controls. `/addchannel <channel ID or @username>` verifies that the bot is a channel administrator. `/channels` and `/listchannels` list configured channels. Inline channel actions enable/disable or remove configuration; removing a channel does not remove indexed records. `/history <channel link|username|ID>`, `/history_status`, `/history_cancel <channel>`, `/history_resume <channel>`, and `/history_logs <channel>` operate on channel history scans. `/request_queue` opens request reviews. `/setplan <PRO|MAX|ULTRA> <price> <currency> <duration_days>` configures a plan and `/payment_instructions <text>` sets the manual instructions. `/payments` opens pending payments for manual approval; approval activates the configured plan, while screenshots alone are never treated as verification. `/review_payment <approve|reject> <reference>` reviews long payment references. `/referrals` shows referral attribution count. Admin checks are performed server-side.
 
 ## Firebase setup
 

@@ -2,6 +2,7 @@
 from pyrogram import filters
 from database.referrals import attribute_referral, get_referral_count
 from database.users import get_user
+from helpers.permissions import require_admin, PermissionDenied
 
 
 def register(app, cfg):
@@ -18,7 +19,9 @@ def register(app, cfg):
     async def referral_stats(_, message):
         if not message.from_user:
             return
-        if message.from_user.id != cfg.owner_id and message.from_user.id not in cfg.admin_ids:
+        try:
+            await require_admin(message.from_user.id, cfg.owner_id, cfg.admin_ids)
+        except PermissionDenied:
             return await message.reply_text("Not authorized.")
         from database.firebase import FirebaseStore
         rows = await FirebaseStore().get("referrals") or {}

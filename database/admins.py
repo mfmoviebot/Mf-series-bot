@@ -17,6 +17,8 @@ async def list_admins():
         return set()
     result = set()
     for key, value in records.items():
+        if isinstance(value, dict) and value.get("active") is False:
+            continue
         raw_uid = value.get("user_id", key) if isinstance(value, dict) else key
         try:
             uid = int(raw_uid)

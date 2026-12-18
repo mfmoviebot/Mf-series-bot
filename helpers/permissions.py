@@ -9,8 +9,8 @@ class PermissionDenied(PermissionError):
 async def is_admin(user_id, owner_id, admin_ids=None):
     """Check owner/configured IDs or the Firebase admin registry.
 
-    Pass admin_ids to avoid a database lookup when configuration already contains
-    the complete administrator set. Otherwise the Firebase registry is consulted.
+    Configured IDs remain valid; Firebase records are also checked so an owner can
+    add or revoke administrators without replacing Render environment values.
     """
     if isinstance(user_id, bool) or not isinstance(user_id, int) or user_id <= 0:
         return False
@@ -18,8 +18,8 @@ async def is_admin(user_id, owner_id, admin_ids=None):
         raise ValueError("owner_id must be a positive integer")
     if user_id == owner_id:
         return True
-    if admin_ids is not None:
-        return user_id in admin_ids
+    if admin_ids is not None and user_id in admin_ids:
+        return True
     return await _registry_is_admin(user_id, owner_id)
 
 

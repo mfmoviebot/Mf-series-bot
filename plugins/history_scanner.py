@@ -17,6 +17,7 @@ from database.history import add_log, get_logs, get_scan, save_scan
 from helpers.parser import parse_filename
 from helpers.validators import valid_file_message
 from database.files import index_file
+from helpers.permissions import is_admin as has_admin_access
 
 log = logging.getLogger(__name__)
 store = FirebaseStore()
@@ -140,11 +141,11 @@ class HistoryScanner:
 def register(app, cfg):
     scanner = HistoryScanner(app)
 
-    def is_admin(user):
-        return bool(user and (user.id == cfg.owner_id or user.id in cfg.admin_ids))
+    async def is_admin(user):
+        return bool(user and await has_admin_access(user.id, cfg.owner_id, cfg.admin_ids))
 
     async def allowed(message):
-        if is_admin(getattr(message, "from_user", None)):
+        if await is_admin(getattr(message, "from_user", None)):
             return True
         await message.reply_text("Not authorized.")
         return False
