@@ -1,5 +1,6 @@
 """Firebase Admin SDK bootstrap supporting JSON and Base64 environment values."""
 import base64, json, logging, os
+from pathlib import Path
 import firebase_admin
 from firebase_admin import credentials, db
 from config import Config
@@ -11,6 +12,8 @@ def initialize_firebase(cfg: Config):
         return db.reference("/")
     raw = cfg.firebase_service_account.strip()
     try:
+        if not raw and cfg.firebase_service_account_file:
+            raw = Path(cfg.firebase_service_account_file).read_text(encoding="utf-8").strip()
         try:
             info = json.loads(raw)
         except json.JSONDecodeError:

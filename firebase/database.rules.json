@@ -1,6 +1,25 @@
 {
   "rules": {
     ".read": false,
-    ".write": false
+    ".write": false,
+    "users": { ".indexOn": ["last_seen", "registered_at", "status"] },
+    "admins": { ".indexOn": ["role", "active"] },
+    "files": { ".indexOn": ["file_unique_id", "source_channel_id", "classification", "indexed_at", "normalized_title", "quality", "language"] },
+    "movies": { ".indexOn": ["normalized_title", "updated_at", "release_year"] },
+    "series": { ".indexOn": ["normalized_title", "updated_at"] },
+    "episodes": { ".indexOn": ["series_id", "season", "episode", "quality", "language"] },
+    "database_channels": { ".indexOn": ["enabled", "primary", "updated_at"] },
+    "history_scans": { ".indexOn": ["channel_id", "status", "updated_at"] },
+    "pending_reviews": { ".indexOn": ["status", "created_at", "source_channel_id"] },
+    "premium_users": { ".indexOn": ["plan", "expires_at", "status"] },
+    "subscriptions": { ".indexOn": ["user_id", "status", "expires_at"] },
+    "payments": { ".indexOn": ["user_id", "status", "created_at", "transaction_ref"] },
+    "referrals": { ".indexOn": ["referrer_id", "referred_user_id", "status", "created_at"] },
+    "requests": { ".indexOn": ["user_id", "status", "created_at", "normalized_title"] },
+    "search_history": { ".indexOn": ["user_id", "created_at"] },
+    "recently_viewed": { ".indexOn": ["user_id", "viewed_at"] },
+    "admin_logs": { ".indexOn": ["admin_id", "action", "created_at"] },
+    "error_logs": { ".indexOn": ["category", "created_at"] },
+    "backup_logs": { ".indexOn": ["status", "created_at"] }
   }
 }

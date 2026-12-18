@@ -4,7 +4,7 @@ from database.firebase import FirebaseStore
 from helpers.parser import parse_filename
 from helpers.validators import valid_file_message
 from datetime import datetime, timezone
-store=FirebaseStore()
+from database.files import index_file, store
 def register(app):
     @app.on_message(filters.channel)
     async def index(_, message):
@@ -14,10 +14,10 @@ def register(app):
         media=valid_file_message(message)
         if not media:return
         uid=media.file_unique_id
-        existing=await store.get("file_unique_ids/"+uid)
-        if existing:return
         name=getattr(media,"file_name",None) or f"{getattr(media,'file_id','media')}.bin"
         parsed=parse_filename(name)
-        record={**parsed,"file_id":media.file_id,"file_unique_id":uid,"file_size":media.file_size,"mime_type":getattr(media,"mime_type",None),"media_type":"document" if message.document else "video" if message.video else "audio","source_channel_id":message.chat.id,"source_message_id":message.id,"indexed_at":datetime.now(timezone.utc).isoformat()}
-        # Atomic multi-location write: dedupe key and file record become visible together.
-        await store.update("", {f"files/{uid}":record,f"file_unique_ids/{uid}":uid})
+        source={"channel_id":message.chat.id,"channel_title":getattr(message.chat,"title",None),"message_id":message.id,"date":getattr(message,"date",None).isoformat() if getattr(message,"date",None) else None,"caption":getattr(message,"caption",None),"file_id":media.file_id}
+        record={**parsed,"file_id":media.file_id,"file_unique_id":uid,"file_size":media.file_size,"mime_type":getattr(media,"mime_type",None),"media_type":"document" if message.document else "video" if message.video else "audio","source_channel_id":message.chat.id,"source_message_id":message.id,"sources":[source],"indexed_at":datetime.now(timezone.utc).isoformat()}
+        indexed=await index_file(uid,record)
+        if indexed and parsed.get("classification")=="pending":
+            await store.set(f"pending_reviews/{uid}", {"file_unique_id":uid,"source":source,"original_filename":name,"record":record})

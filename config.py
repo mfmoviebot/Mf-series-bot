@@ -18,6 +18,7 @@ class Config:
     owner_id: int
     firebase_database_url: str
     firebase_service_account: str
+    firebase_service_account_file: str | None
     log_channel_id: int | None
     port: int
 
@@ -31,5 +32,9 @@ def load_config() -> Config:
         port = int(os.getenv("PORT", "10000"))
     except ValueError as exc:
         raise RuntimeError("API_ID, OWNER_ID, ADMIN_IDS, LOG_CHANNEL_ID and PORT must contain valid integers") from exc
+    service_account = os.getenv("FIREBASE_SERVICE_ACCOUNT", "").strip()
+    service_account_file = os.getenv("FIREBASE_SERVICE_ACCOUNT_FILE", "").strip() or None
+    if not service_account and not service_account_file:
+        raise RuntimeError("Set FIREBASE_SERVICE_ACCOUNT or FIREBASE_SERVICE_ACCOUNT_FILE")
     return Config(api_id, _required("API_HASH"), _required("BOT_TOKEN"), admins, owner_id,
-                  _required("FIREBASE_DATABASE_URL"), _required("FIREBASE_SERVICE_ACCOUNT"), log_channel_id, port)
+                  _required("FIREBASE_DATABASE_URL"), service_account, service_account_file, log_channel_id, port)

@@ -1,32 +1,118 @@
+"""Owner/admin controls for channel indexing configuration."""
 from pyrogram import filters
 from pyrogram.types import InlineKeyboardMarkup, InlineKeyboardButton
-from database.channels import list_channels
+from database.channels import list_channels, save_channel, remove_channel
+from database.firebase import FirebaseStore
+from datetime import datetime, timezone
+
+store = FirebaseStore()
+
 
 def register(app, cfg):
-    def admin(uid): return uid==cfg.owner_id or uid in cfg.admin_ids
+    def is_admin(uid):
+        return uid == cfg.owner_id or uid in cfg.admin_ids
+
+    async def reject(query):
+        await query.answer("Not authorized", show_alert=True)
+
     @app.on_message(filters.command("admin"))
     async def panel(_, message):
-        if not admin(message.from_user.id): return
-        await message.reply_text("MF Auto Filter Admin Panel",reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("Database channels",callback_data="adm:channels")]]))
-    @app.on_callback_query(filters.regex(r"^adm:channels$"))
-    async def channels(_, query):
-        if not admin(query.from_user.id): return await query.answer("Unauthorized",show_alert=True)
-        data=await list_channels()
-        text="\n".join(f"{v.get('title')} — {k} ({'enabled' if v.get('enabled',True) else 'disabled'})" for k,v in data.items()) or "No channels configured. Add bot as admin and use /addchannel <id> in a future setup."
-        await query.message.edit_text(text)
+        if not is_admin(message.from_user.id):
+            return
+        keyboard = InlineKeyboardMarkup([
+            [InlineKeyboardButton("Database channels", callback_data="adm:channels")],
+            [InlineKeyboardButton("Indexing dashboard", callback_data="adm:stats")],
+            [InlineKeyboardButton("Close", callback_data="adm:close")],
+        ])
+        await message.reply_text("MF AUTO FILTER BOT — Admin Panel", reply_markup=keyboard)
+
+    @app.on_callback_query(filters.regex(r"^adm:(channels|stats|close)$"))
+    async def panel_actions(_, query):
+        if not is_admin(query.from_user.id):
+            return await reject(query)
+        action = query.matches[0].group(1)
+        if action == "close":
+            await query.message.delete()
+            return await query.answer()
+        if action == "stats":
+            files = await store.get("usage_stats/indexing") or {}
+            channels = await list_channels()
+            text = ("Indexing Dashboard\n"
+                    f"Active channels: {sum(bool(v.get('enabled', True)) for v in channels.values())}\n"
+                    f"Indexed count: {files.get('indexed', '—')}\n"
+                    f"Pending review: {files.get('pending', '—')}\n"
+                    f"Failed: {files.get('failed', '—')}\n"
+                    f"Last indexed: {files.get('last_indexed_at', '—')}")
+            return await query.message.edit_text(text, reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("Back", callback_data="adm:channels")]]))
+        data = await list_channels()
+        buttons = []
+        for cid, channel in sorted(data.items(), key=lambda x: x[1].get("title", "").lower()):
+            state = "Enabled" if channel.get("enabled", True) else "Disabled"
+            buttons.append([InlineKeyboardButton(f"{channel.get('title', cid)} · {state}", callback_data=f"adm:toggle:{cid}")])
+            buttons.append([InlineKeyboardButton(f"Remove {channel.get('title', cid)}", callback_data=f"adm:remove:{cid}")])
+        buttons.append([InlineKeyboardButton("Refresh", callback_data="adm:channels"), InlineKeyboardButton("Back", callback_data="adm:home")])
+        text = "Database channels\nUse /addchannel <channel_id or @username> to add a verified channel. Toggle or remove a channel below; removing it keeps indexed files."
+        await query.message.edit_text(text, reply_markup=InlineKeyboardMarkup(buttons))
+        await query.answer()
+
+    @app.on_callback_query(filters.regex(r"^adm:home$"))
+    async def back_home(_, query):
+        if not is_admin(query.from_user.id):
+            return await reject(query)
+        await query.message.edit_text("MF AUTO FILTER BOT — Admin Panel", reply_markup=InlineKeyboardMarkup([
+            [InlineKeyboardButton("Database channels", callback_data="adm:channels")],
+            [InlineKeyboardButton("Indexing dashboard", callback_data="adm:stats")],
+        ]))
+        await query.answer()
+
+    @app.on_callback_query(filters.regex(r"^adm:(toggle|remove):(-?\d+)$"))
+    async def channel_action(_, query):
+        if not is_admin(query.from_user.id):
+            return await reject(query)
+        action, cid = query.matches[0].group(1), query.matches[0].group(2)
+        channels = await list_channels()
+        current = channels.get(cid)
+        if not current:
+            await query.answer("Channel no longer exists", show_alert=True)
+            return
+        if action == "remove":
+            await remove_channel(cid)  # Indexed file records intentionally remain.
+            await query.answer("Channel removed; indexed files were retained.")
+        else:
+            await save_channel(int(cid), current.get("title", cid), current.get("username"), not current.get("enabled", True))
+            await query.answer("Channel status updated")
+        # Render the updated listing inline without depending on a second click.
+        channels = await list_channels()
+        buttons = []
+        for key, item in sorted(channels.items(), key=lambda x: x[1].get("title", "").lower()):
+            label = "Enabled" if item.get("enabled", True) else "Disabled"
+            buttons.append([InlineKeyboardButton(f"{item.get('title', key)} · {label}", callback_data=f"adm:toggle:{key}")])
+            buttons.append([InlineKeyboardButton(f"Remove {item.get('title', key)}", callback_data=f"adm:remove:{key}")])
+        buttons.append([InlineKeyboardButton("Back", callback_data="adm:home")])
+        await query.message.edit_reply_markup(InlineKeyboardMarkup(buttons))
+
     @app.on_message(filters.command("addchannel"))
     async def add_channel(_, message):
-        if not admin(message.from_user.id): return
-        if len(message.command)<2:return await message.reply_text("Usage: /addchannel <channel_id or @username> (bot must be channel admin).")
+        if not is_admin(message.from_user.id):
+            return
+        if len(message.command) < 2:
+            return await message.reply_text("Usage: /addchannel <channel_id or @username>. The bot must be an administrator there.")
         try:
-            chat=await app.get_chat(message.command[1]); member=await app.get_chat_member(chat.id,"me")
-            if member.status not in ("administrator","owner"): return await message.reply_text("Bot must be an administrator in that channel.")
-            from database.channels import save_channel
-            await save_channel(chat.id,chat.title or str(chat.id),chat.username,True)
-            await message.reply_text(f"Channel enabled for indexing: {chat.title} ({chat.id})")
-        except Exception: await message.reply_text("Could not verify that channel. Check the ID/link and ensure the bot has access.")
-    @app.on_message(filters.command("channels"))
+            chat = await app.get_chat(message.command[1])
+            member = await app.get_chat_member(chat.id, "me")
+            status = str(member.status).lower().split(".")[-1]
+            if status not in ("administrator", "owner", "creator"):
+                return await message.reply_text("Bot must be an administrator in that channel.")
+            await save_channel(chat.id, chat.title or str(chat.id), chat.username, True)
+            await store.update("channel_indexing/" + str(chat.id), {"enabled": True, "last_configured_at": datetime.now(timezone.utc).isoformat()})
+            await message.reply_text(f"Channel verified and enabled for indexing: {chat.title} ({chat.id})")
+        except Exception:
+            await message.reply_text("Could not verify the channel. Check the link/ID and bot administrator access.")
+
+    @app.on_message(filters.command(["channels", "listchannels"]))
     async def show_channels(_, message):
-        if not admin(message.from_user.id):return
-        data=await list_channels()
-        await message.reply_text("\n".join(f"{k}: {v.get('title')}" for k,v in data.items()) or "No channels configured.")
+        if not is_admin(message.from_user.id):
+            return
+        data = await list_channels()
+        text = "\n".join(f"{key}: {v.get('title', 'Untitled')} — {'enabled' if v.get('enabled', True) else 'disabled'}" for key, v in data.items())
+        await message.reply_text(text or "No database channels configured.")
